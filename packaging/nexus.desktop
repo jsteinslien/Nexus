@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nexus
+GenericName=Project Command Center
+Comment=Tasks, features, roadmap, docs and code for a Git repository
+Exec=nexus %f
+Icon=nexus
+Terminal=false
+Categories=Development;ProjectManagement;
+Keywords=issues;tasks;roadmap;git;
+StartupWMClass=nexus

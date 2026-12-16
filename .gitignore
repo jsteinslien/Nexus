@@ -1,0 +1,10 @@
+/target/
+/release/
+/packages/
+__pycache__/
+/.nexus.bak-*/
+.idea/
+.vscode/
+.DS_Store
+*.sw?
+*.log

@@ -1,0 +1,135 @@
+name: Build and release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_BUILD_JOBS: '3'
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request' || (!github.event.deleted && (github.ref_type == 'branch' || github.event.created))
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.tag.outputs.publish }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tag
+        if: github.ref_type == 'tag'
+        run: |
+          if git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping release. The tagged commit is outside main."
+          fi
+
+  build:
+    needs: check
+    if: github.ref_type != 'tag' || needs.check.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libasound2-dev fonts-dejavu-core
+      - name: Select stable Rust
+        run: rustup update stable --no-self-update
+      - name: Run unit and headless GUI tests
+        if: runner.os == 'Linux'
+        run: cargo +stable test --locked
+      - name: Build all three binaries
+        run: cargo +stable build --release --locked --bins
+      - name: Smoke test and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir example
+          ./target/release/nexus --version
+          ./target/release/nexus-init example
+          ./target/release/nexus-validate --json example
+          python scripts/package.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref_type == 'tag'
+        with:
+          name: nexus-${{ runner.os }}
+          path: packages/nexus-*
+          if-no-files-found: error
+          compression-level: 0
+
+  source:
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - name: Bundle source, build scripts and locked dependencies
+        run: |
+          mkdir -p nexus-source/.cargo
+          git archive HEAD | tar -x -C nexus-source
+          (
+            cd nexus-source
+            cargo +stable vendor --locked --versioned-dirs vendor > ../vendor-config.toml
+            mv ../vendor-config.toml .cargo/config.toml
+            cargo +stable metadata --locked --offline --format-version 1 > /dev/null
+          )
+          tar -czf nexus-source.tar.gz nexus-source
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nexus-source
+          path: nexus-source.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: [check, build, source]
+    if: needs.check.outputs.publish == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: nexus-*
+          merge-multiple: true
+          path: packages
+      - name: Verify tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          cd packages
+          sha256sum nexus-linux-x86_64.tar.gz nexus-windows-x86_64.zip nexus-source.tar.gz > SHA256SUMS
+          gh release create --verify-tag --title "Nexus $TAG" \
+            --notes "Nexus is distributed under GPL-3.0-or-later without warranty. Download nexus-source.tar.gz for the corresponding source, build scripts and vendored dependencies." \
+            -- "$TAG" nexus-linux-x86_64.tar.gz nexus-windows-x86_64.zip nexus-source.tar.gz SHA256SUMS
