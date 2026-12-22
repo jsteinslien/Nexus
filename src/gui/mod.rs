@@ -71,6 +71,8 @@ pub enum IssueFilter {
     Sort(Sort),
     /// Back to the defaults (keeps the search text).
     Clear,
+    /// Back to the defaults, search text included.
+    ClearAll,
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +137,8 @@ pub enum Shortcut {
     View(usize),
     /// Ctrl+B: collapse or expand the sidebar.
     ToggleSidebar,
-    /// Enter outside text fields: open the shown item as a full page.
+    /// Enter outside text fields: open the shown item as a full page (or
+    /// save and continue in the unsaved-changes dialog).
     Open,
 }
 
@@ -200,6 +203,8 @@ pub enum Message {
     ConfirmDelete,
     CancelDialog,
     ConfirmDiscard,
+    /// The unsaved-changes dialog's "Save": save, then do what was asked.
+    SaveAndContinue,
     /// (title of the item the user deleted, result)
     Deleted(String, Result<crate::project::DeleteReport, String>),
     CopyContext(Item),
@@ -233,6 +238,8 @@ pub enum Message {
     CloseFile,
     /// Open the task's anchored code in the user's editor.
     OpenInEditor(String),
+    /// Open the Code view's file in the user's editor, at the cursor's line.
+    OpenFileInEditor,
     // structure
     ToggleDir(String),
     RetryStructure,
@@ -355,7 +362,11 @@ impl App {
             })
         });
         let task = match open {
-            Some(path) => Task::batch([recent, update::update(&mut app, Message::OpenRecent(path))]),
+            Some(path) => {
+                // `nexus src/` means the project around that folder.
+                let path = crate::project::enclosing_project(std::path::Path::new(&path)).to_string_lossy().to_string();
+                Task::batch([recent, update::update(&mut app, Message::OpenRecent(path))])
+            }
             None => recent,
         };
         (app, task)

@@ -187,8 +187,10 @@ fn placement(ws: &Workspace, e: &EditorState) -> Vec<El> {
             }
             rows.push(ui::prop("Feature", choice_pick("ed-feature", options, Some(&sel), "None", true, |c| ed(EdMsg::Feature(c)))).into_any_element());
 
+            // Not itself or its own subtasks: that would be a loop.
+            let below: std::collections::HashSet<String> = data.ids_deleted_with(&t.id).into_iter().collect();
             let mut parents = vec![Choice::none("None")];
-            parents.extend(data.tasks.iter().filter(|x| x.id != t.id).map(|x| Choice { id: x.id.clone(), label: x.title.clone() }));
+            parents.extend(data.tasks.iter().filter(|x| !below.contains(&x.id)).map(|x| Choice { id: x.id.clone(), label: x.title.clone() }));
             let psel = choice_for(&t.parent_id, "None", |id| data.tasks.iter().find(|x| x.id == id).map(|x| x.title.clone()));
             if !parents.contains(&psel) {
                 parents.push(psel.clone());
@@ -299,7 +301,7 @@ fn linked(ws: &Workspace, e: &EditorState, removable: bool) -> Div {
 /// The header buttons shared by the window and the page.
 fn copy_context(e: &EditorState) -> El {
     ui::tip(
-        ui::btn("Copy context", Some(Message::CopyContext(e.base.clone()))),
+        ui::btn("Copy context", Some(Message::CopyContext(e.draft.clone()))),
         "Copies this item with its plan position, docs and code, ready to paste into a coding agent",
     )
     .into_any_element()

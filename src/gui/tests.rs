@@ -13,6 +13,11 @@ use super::*;
 use crate::items;
 use crate::project;
 
+thread_local! {
+    /// The list row the next frames scroll into view ([`task::Effect::Reveal`]).
+    static REVEAL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
 struct Snap {
     app: Option<App>,
     ui: super::ui::UiState,
@@ -22,10 +27,13 @@ impl gpui::Render for Snap {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         self.ui.begin_frame();
         let mut vx = super::ui::Vx { window, cx, ui: &mut self.ui };
-        match &self.app {
+        let root = match &self.app {
             Some(app) => views::root(app, &mut vx),
             None => gpui::div().into_any_element(),
-        }
+        };
+        // Like the shell: once the frame's rows are known, again until it settles.
+        REVEAL.with_borrow_mut(|reveal| reveal.take_if(|key| self.ui.reveal(task::Pane::List, key)));
+        root
     }
 }
 
@@ -1432,7 +1440,7 @@ fn long_board_cards_stay_in_their_column_and_scroll_to_the_last_row() {
             let card = window.find(first.clone()).bounds();
             assert!(card.right() <= area.left() + px(20. + step));
             assert!(card.size.height <= px(110.), "{card:?}");
-            assert!(!window.find(last.clone()).visible());
+            assert!(window.try_find(last.clone()).is_none_or(|e| !e.visible()));
             area
         });
         cx.simulate_event(ScrollEvent {
@@ -1442,7 +1450,7 @@ fn long_board_cards_stay_in_their_column_and_scroll_to_the_last_row() {
         });
         cx.update(|window, cx| {
             window.render_frame(cx);
-            assert!(!window.find(first).visible());
+            assert!(window.try_find(first).is_none_or(|e| !e.visible()));
             assert!(window.find(last).visible());
         });
     });
@@ -1517,4 +1525,403 @@ fn wheel_steps_accumulate_and_horizontal_scroll_does_not_move_the_list() {
         motion::TEST_MODE.set(motion::Mode::Off);
     });
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Runs a save the way the background task would, then reports it.
+fn finish_save(app: &mut App, root: &Path) {
+    let ed = ws(app).editor.as_ref().unwrap();
+    assert!(ed.saving, "a save was started");
+    let (id, saved) = (ed.base.id().to_string(), update::save_draft(root.to_str().unwrap(), ed.draft.clone(), ed.base.clone()));
+    send(app, Message::ItemSaved(id, saved));
+}
+
+#[test]
+fn new_item_commands_open_the_quick_add_row() {
+    use views::palette::Command;
+    let root = fixture("new_commands");
+    let mut app = make_app(&root);
+    for (command, view, field) in [
+        (Command::NewIssue, View::Issues, "issues-quick-add"),
+        (Command::NewFeature, View::Features, "features-quick-add"),
+        (Command::NewRoadmapItem, View::Roadmap, "roadmap-quick-add"),
+    ] {
+        send(&mut app, Message::Navigate(View::Overview));
+        let effects = update::update(&mut app, Message::PaletteCommand(command)).effects();
+        assert!(effects.contains(&task::Effect::Focus(task::Field::QuickAdd)), "{command:?}");
+        assert_eq!(ws(&app).view, view);
+        assert!(shown(&mut app, field), "{command:?} shows its title box");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn new_and_find_leave_an_item_page_in_a_narrow_window() {
+    let root = fixture("narrow_new");
+    let mut app = make_app(&root);
+    send(&mut app, Message::WindowResized(1100.0));
+    for (shortcut, field) in [(Shortcut::New, "issues-quick-add"), (Shortcut::Find, "issues-search")] {
+        send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+        assert!(ws(&app).page_shown());
+        send(&mut app, Message::Key(shortcut));
+        assert!(!ws(&app).page_shown() && shown(&mut app, field), "{shortcut:?}");
+    }
+    // With unsaved edits the question comes first, and the shortcut after it.
+    send(&mut app, Message::CloseQuickAdd);
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    send(&mut app, Message::Ed(EdMsg::Title("Unsaved".into())));
+    send(&mut app, Message::Key(Shortcut::New));
+    assert!(matches!(ws(&app).dialog, Some(Dialog::DiscardDraft { .. })) && ws(&app).page_shown());
+    send(&mut app, Message::ConfirmDiscard);
+    assert!(ws(&app).quick_open && ws(&app).editor.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_unsaved_changes_question_can_save_and_go_on() {
+    let root = fixture("save_continue");
+    let mut app = make_app(&root);
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    send(&mut app, Message::Ed(EdMsg::Title("Kept title".into())));
+    send(&mut app, Message::OpenItem("invites".into()));
+    render_once(&mut app);
+    // Enter picks "Save and continue"; the move happens once the file is written.
+    send(&mut app, Message::Key(Shortcut::Open));
+    assert!(ws(&app).dialog.is_none());
+    assert_eq!(ws(&app).view, View::Issues);
+    finish_save(&mut app, &root);
+    assert_eq!(ws(&app).view, View::Features);
+    assert_eq!(ws(&app).editor.as_ref().unwrap().base.id(), "invites");
+    let on_disk: crate::task::Task = items::read_entity(&root, "iss-01").unwrap();
+    assert_eq!(on_disk.title, "Kept title");
+
+    // A refused save goes nowhere and says why.
+    send(&mut app, Message::Ed(EdMsg::Title(" ".into())));
+    send(&mut app, Message::OpenItem("iss-01".into()));
+    send(&mut app, Message::SaveAndContinue);
+    assert_eq!(ws(&app).view, View::Features);
+    assert!(ws(&app).after_save.is_none());
+    assert!(ws(&app).editor.as_ref().unwrap().error.as_deref().is_some_and(|e| e.contains("title")));
+
+    // A failed one too: a later save must not suddenly leave.
+    send(&mut app, Message::Ed(EdMsg::Title("Fine".into())));
+    send(&mut app, Message::OpenItem("iss-01".into()));
+    send(&mut app, Message::SaveAndContinue);
+    send(&mut app, Message::ItemSaved("invites".into(), Err("disk full".into())));
+    assert!(ws(&app).after_save.is_none() && ws(&app).editor.as_ref().unwrap().dirty());
+    send(&mut app, Message::Key(Shortcut::Save));
+    finish_save(&mut app, &root);
+    assert_eq!(ws(&app).view, View::Features);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unsaved_edits_can_be_saved_from_any_view() {
+    let root = fixture("save_anywhere");
+    let mut app = make_app(&root);
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    send(&mut app, Message::Ed(EdMsg::Title(String::new())));
+    send(&mut app, Message::Navigate(View::Docs));
+    send(&mut app, Message::Key(Shortcut::Save));
+    assert!(app.error.as_deref().is_some_and(|e| e.contains("title")), "the editor is out of sight, so a notice says why");
+    send(&mut app, Message::Key(Shortcut::Escape));
+    assert!(app.error.is_none(), "Escape dismisses the notice");
+    send(&mut app, Message::Ed(EdMsg::Title("Saved from Docs".into())));
+    send(&mut app, Message::Key(Shortcut::Save));
+    finish_save(&mut app, &root);
+    assert_eq!(ws(&app).view, View::Docs);
+    assert!(!ws(&app).editor.as_ref().unwrap().dirty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn edits_undone_during_a_save_are_not_unsaved() {
+    let root = fixture("undone");
+    let mut app = make_app(&root);
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    send(&mut app, Message::Ed(EdMsg::Title("New".into())));
+    let ed = ws(&app).editor.as_ref().unwrap();
+    let saved = update::save_draft(root.to_str().unwrap(), ed.draft.clone(), ed.base.clone()).unwrap();
+    send(&mut app, Message::Ed(EdMsg::Title("New and more".into())));
+    send(&mut app, Message::ItemSaved("iss-01".into(), Ok(saved)));
+    assert!(ws(&app).editor.as_ref().unwrap().dirty());
+    send(&mut app, Message::Ed(EdMsg::Title("New".into())));
+    assert!(!ws(&app).editor.as_ref().unwrap().dirty(), "only the timestamps differ");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_item_opened_while_its_status_is_written_shows_the_new_status() {
+    let root = fixture("status_race");
+    let mut app = make_app(&root);
+    let base = ws(&app).data.find("iss-01").unwrap();
+    let mut edited = base.clone();
+    if let Item::Task(t) = &mut edited {
+        t.status = crate::task::TaskStatus::new("done");
+    }
+    let saved = update::save_draft(root.to_str().unwrap(), edited, base).unwrap();
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    send(&mut app, Message::ItemSaved("iss-01".into(), Ok(saved)));
+    let ed = ws(&app).editor.as_ref().unwrap();
+    assert_eq!(ed.draft.status(), "done");
+    assert!(!ed.dirty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_search_without_results_can_be_cleared() {
+    let root = fixture("clear_search");
+    let mut app = make_app(&root);
+    send(&mut app, Message::Navigate(View::Issues));
+    send(&mut app, Message::IssueFilter(IssueFilter::Query("zzz-nothing".into())));
+    let clear = Message::IssueFilter(IssueFilter::Query(String::new()));
+    assert!(shown(&mut app, super::ui::auto_id("Clear search", &Some(clear))));
+    send(&mut app, Message::IssueFilter(IssueFilter::Kind("bug".into())));
+    let both = Message::IssueFilter(IssueFilter::ClearAll);
+    assert!(shown(&mut app, super::ui::auto_id("Clear search and filters", &Some(both.clone()))));
+    send(&mut app, both);
+    assert_eq!(views::issues::visible_tasks(ws(&app)).len(), 3);
+
+    // Priorities match whatever their case, as they already sort.
+    send(&mut app, Message::IssueFilter(IssueFilter::Priority("P0".into())));
+    assert_eq!(views::issues::visible_tasks(ws(&app)).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn arrow_keys_step_through_the_visible_files() {
+    let root = fixture("file_arrows");
+    std::fs::write(root.join("src/b.ts"), "export const b = 1;\n").unwrap();
+    let mut app = make_app(&root);
+    send(&mut app, Message::Navigate(View::Code));
+    let files = |app: &App| update::visible_keys(ws(app));
+    assert_eq!(files(&app), ["README.md"], "folders are closed");
+    send(&mut app, Message::ToggleDir("src".into()));
+    assert_eq!(files(&app), ["src/auth.ts", "src/b.ts", "README.md"]);
+    send(&mut app, Message::Key(Shortcut::Down));
+    send(&mut app, Message::Key(Shortcut::Down));
+    assert_eq!(ws(&app).code.as_ref().unwrap().path, "src/b.ts");
+    send(&mut app, Message::FilesQuery("AUTH".into()));
+    assert_eq!(files(&app), ["src/auth.ts"]);
+    send(&mut app, Message::FilesQuery(String::new()));
+
+    // Not away from a task title that is being typed.
+    send(&mut app, Message::FileLoaded("src/b.ts".into(), Ok("export const b = 1;\n".into()), None));
+    select_code(&mut app, (0, 10));
+    send(&mut app, Message::CodeCreateTitle("Check b".into()));
+    send(&mut app, Message::Key(Shortcut::Up));
+    assert_eq!(ws(&app).code.as_ref().unwrap().path, "src/b.ts");
+    render_once(&mut app);
+
+    // Escape in another view leaves that form alone.
+    send(&mut app, Message::Navigate(View::Issues));
+    send(&mut app, Message::Key(Shortcut::Escape));
+    assert!(ws(&app).code.as_ref().unwrap().create.is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_running_create_is_not_sent_twice_by_a_new_selection() {
+    let root = fixture("code_busy");
+    let mut app = make_app(&root);
+    let text = std::fs::read_to_string(root.join("src/auth.ts")).unwrap();
+    send(&mut app, Message::OpenFile("src/auth.ts".into(), None));
+    send(&mut app, Message::FileLoaded("src/auth.ts".into(), Ok(text.clone()), None));
+    select_code(&mut app, range_of(&text, "login"));
+    send(&mut app, Message::CodeCreateTitle("Once".into()));
+    send(&mut app, Message::CodeCreateSubmit);
+    select_code(&mut app, range_of(&text, "return"));
+    let again = update::update(&mut app, Message::CodeCreateSubmit);
+    assert_eq!(again.into_parts().0.len(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn links_with_escapes_and_line_numbers_open_the_right_place() {
+    let root = fixture("link_targets");
+    std::fs::write(root.join("docs/my notes.md"), "# Hi\n").unwrap();
+    let mut app = make_app(&root);
+    send(&mut app, Message::Select(View::Issues, Some("task-a".into())));
+    let link: crate::items::Link = serde_json::from_value(serde_json::json!({"type": "doc", "path": "docs/my%20notes.md#hi"})).unwrap();
+    ws_mut(&mut app).editor.as_mut().unwrap().add_link(link);
+    let last = ws(&app).editor.as_ref().unwrap().draft.links().len() - 1;
+    send(&mut app, Message::Ed(EdMsg::OpenLink(last)));
+    assert_eq!(ws(&app).docs_state.requested.as_deref(), Some("docs/my notes.md"));
+
+    // `file.ts#L3`: the load it starts carries the line.
+    let (futures, _) = update::update(&mut app, Message::ItemLinkClicked("src/auth.ts#L3".into())).into_parts();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let loaded = futures.into_iter().map(|f| rt.block_on(f)).next().unwrap();
+    assert!(matches!(&loaded, Message::FileLoaded(path, Ok(_), Some(3)) if path == "src/auth.ts"), "{loaded:?}");
+    send(&mut app, loaded);
+    assert_eq!(ws(&app).code.as_ref().unwrap().cursor_line, 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn switching_projects_keeps_unsaved_edits_until_a_folder_is_picked() {
+    let root = fixture("switch_ask");
+    let other = fixture("switch_ask_other");
+    let mut app = make_app(&root);
+    send(&mut app, Message::RecentLoaded(vec![project::RecentProject { info: project::project_info(&other).unwrap(), missing: false }]));
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    send(&mut app, Message::Ed(EdMsg::Title("Unsaved".into())));
+    send(&mut app, Message::SwitchProject);
+    send(&mut app, Message::ConnectPicked(None));
+    assert!(ws(&app).dialog.is_none() && ws(&app).editor.as_ref().unwrap().dirty(), "cancelling the picker costs nothing");
+    send(&mut app, Message::ConnectPicked(Some(other.to_string_lossy().to_string())));
+    assert!(matches!(ws(&app).dialog, Some(Dialog::DiscardDraft { .. })));
+    send(&mut app, Message::ConfirmDiscard);
+    assert_eq!(Path::new(&ws(&app).project.path), other.canonicalize().unwrap());
+
+    // Closing shows the recent projects at once.
+    send(&mut app, Message::RecentLoaded(vec![project::RecentProject { info: project::project_info(&root).unwrap(), missing: false }]));
+    send(&mut app, Message::CloseProject);
+    assert!(matches!(&app.screen, Screen::Start(s) if s.recent.len() == 1));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn the_item_after_a_deleted_page_opens_in_its_window() {
+    let root = fixture("deleted_page");
+    let mut app = make_app(&root);
+    send(&mut app, Message::Select(View::Issues, Some("iss-06".into())));
+    send(&mut app, Message::ItemPage(true));
+    let report = project::delete_item(root.to_str().unwrap(), "iss-06", &Default::default()).unwrap();
+    send(&mut app, Message::Deleted("Member listing".into(), Ok(report)));
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    assert!(ws(&app).window_shown());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_item_created_while_editing_another_does_not_take_over() {
+    let root = fixture("create_while_editing");
+    let mut app = make_app(&root);
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    send(&mut app, Message::Ed(EdMsg::Title("Unsaved".into())));
+    let new = Item::Task(crate::plan::new_task("new-1", "Fresh"));
+    send(&mut app, Message::ItemCreated(QuickKind::Issue, Ok(new)));
+    assert_eq!(ws(&app).selected_issue.as_deref(), Some("iss-01"), "the highlight stays on the item being edited");
+    assert!(app.toast.as_ref().unwrap().text.contains("Fresh"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_title_with_a_line_break_keeps_the_cursor_where_it_is_put() {
+    let root = fixture("line_break");
+    let mut t: crate::task::Task = items::read_entity(&root, "iss-01").unwrap();
+    t.title = "First line\nsecond line".into();
+    items::save_entity(&root, &mut t).unwrap();
+    let mut app = make_app(&root);
+    send(&mut app, Message::Select(View::Issues, Some("iss-01".into())));
+    with_window(&mut app, |vcx| {
+        let texts: Vec<usize> = (0..2)
+            .map(|_| {
+                vcx.update(|window, cx| {
+                    window.render_frame(cx);
+                    ui::VALUE_SYNCS.get()
+                })
+            })
+            .collect();
+        assert_eq!(texts[0], texts[1], "drawing again does not set the text again");
+    });
+    assert!(!ws(&app).editor.as_ref().unwrap().dirty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_palette_lists_a_document_once() {
+    let root = fixture("palette_docs");
+    let mut app = make_app(&root);
+    send(&mut app, Message::OpenPalette);
+    send(&mut app, Message::PaletteQuery("SPEC.md".into()));
+    let hits: Vec<_> = views::palette::palette_actions(ws(&app)).into_iter().filter(|e| e.title == "spec.md").map(|e| e.group.clone()).collect();
+    assert_eq!(hits, ["Doc"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_start_screen_shows_that_it_is_initializing() {
+    let (mut app, _) = App::boot();
+    let info = project::ProjectInfo { path: "/projects/x".into(), name: "x".into(), initialized: false };
+    if let Screen::Start(s) = &mut app.screen {
+        s.form.pending_init = Some(info);
+    }
+    send(&mut app, Message::ConfirmInitialize);
+    render_once(&mut app);
+    assert!(matches!(&app.screen, Screen::Start(s) if s.form.busy.is_some()));
+    send(&mut app, Message::ProjectReady(Err("no permission".into())));
+    send(&mut app, Message::Key(Shortcut::Escape));
+    assert!(app.error.is_none());
+}
+
+#[test]
+fn long_lists_build_only_the_rows_around_the_visible_ones() {
+    use gpui::{point, px, size, ScrollDelta, ScrollEvent};
+
+    let root = fixture("lazy");
+    let mut app = make_app(&root);
+    send(&mut app, Message::WindowResized(1400.));
+    send(&mut app, Message::Navigate(View::Issues));
+    let tasks = &mut ws_mut(&mut app).data.tasks;
+    let task = tasks.iter().find(|t| t.id == "iss-01").unwrap().clone();
+    tasks.clear();
+    for i in 0..400 {
+        let mut t = task.clone();
+        t.id = format!("bulk-{i:03}");
+        t.title = format!("{i:03} {}", "words ".repeat(i % 40)); // cards of different heights
+        tasks.push(t);
+    }
+    for (board, area, row) in [(false, "issues-list", "row"), (true, "issues-board", "card")] {
+        send(&mut app, Message::SetIssuesLayout(board));
+        with_window(&mut app, |cx| {
+            cx.simulate_resize(size(px(1400.), px(800.)));
+            let id = |i: usize| format!("{row}-bulk-{i:03}");
+            let built = |cx: &mut VisualTestContext| cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                (0..400).filter(|i| window.try_find(id(*i)).is_some()).collect::<Vec<_>>()
+            });
+            let first = built(cx);
+            assert!(first.contains(&0) && first.len() < 120, "{area}: {} rows built", first.len());
+            let center = cx.update(|window, _| window.find(area).bounds().center());
+            // Down in steps: wherever it stops, the visible part has no holes.
+            for step in [-3000., -9000., -100000.] {
+                cx.simulate_event(ScrollEvent { position: center, delta: ScrollDelta::Pixels(point(px(0.), px(step))), ..Default::default() });
+                let now = built(cx);
+                assert!(now.len() < 120, "{area}: {} rows built", now.len());
+                cx.update(|window, _| {
+                    let view = window.find(area).bounds();
+                    let mut rows: Vec<_> = now.iter().map(|i| window.find(id(*i)).bounds()).collect();
+                    rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+                    assert!(rows[0].top() <= view.top() && rows.last().unwrap().bottom() >= view.bottom() - px(40.), "{area} at {step}");
+                    assert!(rows.windows(2).all(|w| w[1].top() - w[0].bottom() < px(12.)), "{area} at {step}");
+                });
+            }
+            assert!(cx.update(|window, _| window.find(id(399)).visible()), "{area} reaches the last row");
+        });
+        // The arrow keys bring the selected row into view, wherever it is.
+        let keys = update::visible_keys(ws(&app));
+        for i in [250, 30] {
+            ws_mut(&mut app).selected_issue = Some(keys[i - 1].clone());
+            let effects = update::update(&mut app, Message::Key(Shortcut::Down)).effects();
+            assert_eq!(ws(&app).selected_issue.as_deref(), Some(keys[i].as_str()));
+            assert!(effects.contains(&task::Effect::Reveal(task::Pane::List, keys[i].clone())));
+            send(&mut app, Message::CloseItem);
+            let id = format!("{row}-{}", keys[i]);
+            with_window(&mut app, |cx| {
+                cx.simulate_resize(size(px(1400.), px(800.)));
+                REVEAL.set(Some(keys[i].clone()));
+                cx.update(|window, cx| {
+                    for _ in 0..5 {
+                        window.render_frame(cx);
+                    }
+                    assert!(window.find(id.clone()).visible(), "{area}: {id} is revealed");
+                });
+                assert!(REVEAL.take().is_none(), "{area}: settled");
+            });
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

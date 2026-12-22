@@ -168,7 +168,7 @@ fn extract_declarations(
 
 /// Walks `dir_path`. Unreadable entries are skipped at every level (a
 /// permission problem in one folder never hides the rest of the project).
-fn scan_directory(dir_path: &Path, root_path: &Path, filter: &ScanFilter, budget: &mut usize) -> DirectorySummary {
+fn scan_directory(dir_path: &Path, root_path: &Path, filter: &ScanFilter, parse: bool, budget: &mut usize) -> DirectorySummary {
     let name = dir_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -200,7 +200,7 @@ fn scan_directory(dir_path: &Path, root_path: &Path, filter: &ScanFilter, budget
             if entry_name == ".nexus" || filter.skip(&entry_path, true) {
                 continue;
             }
-            let sub = scan_directory(&entry_path, root_path, filter, budget);
+            let sub = scan_directory(&entry_path, root_path, filter, parse, budget);
             if !sub.files.is_empty() || !sub.subdirectories.is_empty() {
                 subdirectories.push(sub);
             }
@@ -210,8 +210,10 @@ fn scan_directory(dir_path: &Path, root_path: &Path, filter: &ScanFilter, budget
             }
             *budget -= 1;
             let lang = tree_sitter::SupportedLanguage::from_path(&entry_path);
-            let small = entry.metadata().map(|m| m.len() <= MAX_PARSE_BYTES).unwrap_or(false);
-            let declarations = if lang != tree_sitter::SupportedLanguage::Unknown && small {
+            let wanted = parse
+                && lang != tree_sitter::SupportedLanguage::Unknown
+                && entry.metadata().map(|m| m.len() <= MAX_PARSE_BYTES).unwrap_or(false);
+            let declarations = if wanted {
                 match fs::read_to_string(&entry_path) {
                     Ok(content) => extract_declarations(&content, lang, &entry_path),
                     Err(_) => Vec::new(),
@@ -241,7 +243,19 @@ fn scan_directory(dir_path: &Path, root_path: &Path, filter: &ScanFilter, budget
     }
 }
 
+/// Every file of the project with its top-level declarations. Reads and parses
+/// each source file; use [`list_project_files`] when only the tree is needed.
 pub fn build_project_structure(project_path: &str) -> Result<ProjectStructure, String> {
+    scan_project(project_path, true)
+}
+
+/// The project's folders and files, without opening any of them
+/// (`declarations` stay empty). This is what the Code view shows.
+pub fn list_project_files(project_path: &str) -> Result<ProjectStructure, String> {
+    scan_project(project_path, false)
+}
+
+fn scan_project(project_path: &str, parse: bool) -> Result<ProjectStructure, String> {
     let root = Path::new(project_path);
     if !root.exists() {
         return Err("Project path does not exist".to_string());
@@ -253,10 +267,37 @@ pub fn build_project_structure(project_path: &str) -> Result<ProjectStructure, S
     }
     let filter = ScanFilter::new(&root_canonical);
     let mut budget = MAX_FILES;
-    let directories = vec![scan_directory(&root_canonical, &root_canonical, &filter, &mut budget)];
+    let directories = vec![scan_directory(&root_canonical, &root_canonical, &filter, parse, &mut budget)];
 
     Ok(ProjectStructure {
         root_path: root_canonical.to_string_lossy().to_string(),
         directories,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_files_gives_the_same_tree_without_declarations() {
+        let root = std::env::temp_dir().join(format!("nexus_list_files_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/deep")).unwrap();
+        fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        fs::write(root.join("src/deep/b.py"), "def b():\n    pass\n").unwrap();
+        fs::write(root.join("notes.txt"), "x").unwrap();
+        fn flat(dirs: &[DirectorySummary], out: &mut Vec<(String, usize)>) {
+            for d in dirs {
+                out.extend(d.files.iter().map(|f| (f.path.clone(), f.declarations.len())));
+                flat(&d.subdirectories, out);
+            }
+        }
+        let (mut parsed, mut listed) = (Vec::new(), Vec::new());
+        flat(&build_project_structure(root.to_str().unwrap()).unwrap().directories, &mut parsed);
+        flat(&list_project_files(root.to_str().unwrap()).unwrap().directories, &mut listed);
+        assert_eq!(parsed, [("notes.txt".to_string(), 0), ("src/a.rs".into(), 1), ("src/deep/b.py".into(), 1)]);
+        assert_eq!(listed, [("notes.txt".to_string(), 0), ("src/a.rs".into(), 0), ("src/deep/b.py".into(), 0)]);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

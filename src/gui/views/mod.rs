@@ -14,6 +14,7 @@ pub mod workspace;
 
 use gpui::prelude::*;
 use gpui::{div, px, MouseButton};
+use gpui_kit::TestSupportExt;
 
 use super::state::Dialog;
 use super::task::Field;
@@ -132,16 +133,17 @@ fn editor_command_dialog(value: &str, vx: &mut Vx) -> El {
 
 fn discard_dialog(title: &str) -> El {
     dialog(
-        "Discard unsaved changes?".to_string(),
+        "Save changes first?".to_string(),
         ui::col()
             .gap(px(10.0))
-            .child(ui::text(format!("\"{title}\" has changes that are not saved. They will be lost."), theme::SIZE_BASE, theme::TEXT_SECONDARY))
+            .child(ui::text(format!("\"{title}\" has changes that are not saved."), theme::SIZE_BASE, theme::TEXT_SECONDARY))
             .child(ui::gap_h(4.0))
             .child(buttons(vec![
                 ui::btn("Keep editing", Some(Message::CancelDialog)).into_any_element(),
                 ui::btn_danger("Discard changes", Some(Message::ConfirmDiscard)).into_any_element(),
+                ui::tip(ui::btn_primary("Save and continue", Some(Message::SaveAndContinue)), "Enter").test_support().into_any_element(),
             ])),
-        420.0,
+        460.0,
     )
 }
 

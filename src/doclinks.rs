@@ -211,6 +211,30 @@ pub fn markdown_section(markdown: &str, fragment: &str) -> Option<String> {
     Some(lines[start..end].join("\n"))
 }
 
+/// The files a repo-relative link path may mean, most literal first: the path
+/// as written (a folder can be called `C#`), without its `#fragment`, and that
+/// percent-decoded (`my%20notes.md`).
+pub fn link_path_candidates(path: &str) -> Vec<String> {
+    let file = path.split('#').next().unwrap_or(path);
+    let mut out = vec![path.to_string()];
+    for candidate in [file.to_string(), percent_decode(file)] {
+        if !candidate.is_empty() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// The 1-based line of a GitHub-style source fragment: `L10`, `L10-L20`, `L10C3`.
+pub fn line_fragment(fragment: &str) -> Option<usize> {
+    let rest = fragment.strip_prefix(['L', 'l'])?;
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !matches!(rest.as_bytes().get(digits), None | Some(b'-' | b'C')) {
+        return None;
+    }
+    rest[..digits].parse().ok().filter(|n| *n > 0)
+}
+
 /// Resolves `href` (relative to the doc at `from`) to a repo-relative path,
 /// dropping any `#fragment` and decoding `%20`-style escapes. A bare
 /// `#fragment` resolves to `from` itself. `..` never climbs above the root.
@@ -267,6 +291,18 @@ mod tests {
         assert!(last.ends_with("later"));
         assert!(markdown_section(md, "missing").is_none());
         assert!(markdown_section("# A\n```\n## Auth\n```\n", "auth").is_none());
+    }
+
+    #[test]
+    fn link_paths_and_line_fragments() {
+        assert_eq!(link_path_candidates("docs/a.md"), ["docs/a.md"]);
+        assert_eq!(link_path_candidates("docs/my%20a.md#x"), ["docs/my%20a.md#x", "docs/my%20a.md", "docs/my a.md"]);
+        assert_eq!(line_fragment("L10"), Some(10));
+        assert_eq!(line_fragment("L10-L20"), Some(10));
+        assert_eq!(line_fragment("L7C3"), Some(7));
+        for no in ["login", "L", "L0", "Level-1", "10", "L2x"] {
+            assert_eq!(line_fragment(no), None, "{no}");
+        }
     }
 
     #[test]

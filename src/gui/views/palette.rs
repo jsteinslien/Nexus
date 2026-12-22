@@ -1,5 +1,6 @@
 //! Command palette (Ctrl/Cmd+K or +P): fuzzy jump across items, docs and files.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -36,6 +37,7 @@ pub enum Command {
     Search,
     Save,
     CopyContext,
+    OpenInEditor,
     Reload,
     ToggleSidebar,
     EditorCommand,
@@ -45,13 +47,14 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 12] = [
+    pub const ALL: [Command; 13] = [
         Command::NewIssue,
         Command::NewFeature,
         Command::NewRoadmapItem,
         Command::Search,
         Command::Save,
         Command::CopyContext,
+        Command::OpenInEditor,
         Command::Reload,
         Command::ToggleSidebar,
         Command::EditorCommand,
@@ -68,6 +71,7 @@ impl Command {
             Command::Search => "Search the current list",
             Command::Save => "Save",
             Command::CopyContext => "Copy context of the open item",
+            Command::OpenInEditor => "Open in editor",
             Command::Reload => "Reload project data",
             Command::ToggleSidebar => "Toggle sidebar",
             Command::EditorCommand => "Set editor command",
@@ -96,27 +100,34 @@ pub struct PaletteEntry {
     pub detail: String,
     pub haystack: String,
     pub action: PaletteAction,
+    /// `title` and `haystack` in lower case, ready to be matched on every keystroke.
+    search: (String, String),
 }
 
-/// Subsequence match score; higher is better, `None` means no match.
-pub fn fuzzy_score(query: &str, text: &str) -> Option<f32> {
-    if query.is_empty() {
+impl PaletteEntry {
+    fn new(group: impl Into<String>, title: impl Into<String>, detail: impl Into<String>, haystack: impl Into<String>, action: PaletteAction) -> Self {
+        let (title, haystack) = (title.into(), haystack.into());
+        let search = (title.to_lowercase(), haystack.to_lowercase());
+        PaletteEntry { group: group.into(), title, detail: detail.into(), haystack, action, search }
+    }
+}
+
+/// Subsequence match score of `q` in `t` (both in lower case); higher is
+/// better, `None` means no match.
+pub fn fuzzy_score(q: &str, t: &str) -> Option<f32> {
+    if q.is_empty() {
         return Some(0.0);
     }
-    let q = query.to_lowercase();
-    let t = text.to_lowercase();
-    if let Some(i) = t.find(&q) {
+    if let Some(i) = t.find(q) {
         return Some(1000.0 - i as f32 - t.len() as f32 * 0.01);
     }
-    let mut pos = 0usize;
     let mut score = 0.0;
-    let mut last: Option<usize> = None;
-    let tchars: Vec<char> = t.chars().collect();
+    let mut chars = t.chars();
+    let mut first = true;
     for qc in q.chars() {
-        let found = tchars[pos..].iter().position(|c| *c == qc)? + pos;
-        score += if last.is_some_and(|l| found == l + 1) { 5.0 } else { 1.0 };
-        last = Some(found);
-        pos = found + 1;
+        let skipped = chars.position(|c| c == qc)?;
+        score += if skipped == 0 && !first { 5.0 } else { 1.0 };
+        first = false;
     }
     Some(score)
 }
@@ -129,75 +140,37 @@ fn sentence(word: &str) -> String {
 fn all_entries(ws: &Workspace) -> Vec<PaletteEntry> {
     let mut out = Vec::new();
     for (i, v) in View::NAV.into_iter().enumerate() {
-        out.push(PaletteEntry {
-            group: "Go to".into(),
-            title: v.label().into(),
-            detail: ui::shortcut(&(i + 1).to_string()),
-            haystack: String::new(),
-            action: PaletteAction::Go(v),
-        });
+        out.push(PaletteEntry::new("Go to", v.label(), ui::shortcut(&(i + 1).to_string()), "", PaletteAction::Go(v)));
     }
     for c in Command::ALL {
-        out.push(PaletteEntry {
-            group: "Command".into(),
-            title: c.label().into(),
-            detail: c.shortcut(),
-            haystack: String::new(),
-            action: PaletteAction::Command(c),
-        });
+        out.push(PaletteEntry::new("Command", c.label(), c.shortcut(), "", PaletteAction::Command(c)));
     }
     for t in &ws.data.tasks {
-        out.push(PaletteEntry {
-            group: sentence(&t.kind),
-            title: t.title.clone(),
-            detail: ui::status_text(&t.status.0),
-            haystack: format!("{} {}", t.id, t.summary),
-            action: PaletteAction::Item(t.id.clone()),
-        });
+        let hay = format!("{} {}", t.id, t.summary);
+        out.push(PaletteEntry::new(sentence(&t.kind), &t.title, ui::status_text(&t.status.0), hay, PaletteAction::Item(t.id.clone())));
     }
     for f in &ws.data.features {
-        out.push(PaletteEntry {
-            group: "Feature".into(),
-            title: f.title.clone(),
-            detail: ui::status_text(&f.status),
-            haystack: format!("{} {}", f.id, f.summary),
-            action: PaletteAction::Item(f.id.clone()),
-        });
+        let hay = format!("{} {}", f.id, f.summary);
+        out.push(PaletteEntry::new("Feature", &f.title, ui::status_text(&f.status), hay, PaletteAction::Item(f.id.clone())));
     }
     for r in &ws.data.roadmap {
-        out.push(PaletteEntry {
-            group: sentence(&r.kind),
-            title: r.title.clone(),
-            detail: ui::status_text(&r.status),
-            haystack: r.id.clone(),
-            action: PaletteAction::Item(r.id.clone()),
-        });
+        out.push(PaletteEntry::new(sentence(&r.kind), &r.title, ui::status_text(&r.status), &r.id, PaletteAction::Item(r.id.clone())));
     }
     for d in &ws.docs {
-        out.push(PaletteEntry {
-            group: "Doc".into(),
-            title: d.rsplit('/').next().unwrap_or(d).to_string(),
-            detail: d.clone(),
-            haystack: d.clone(),
-            action: PaletteAction::Doc(d.clone()),
-        });
+        out.push(PaletteEntry::new("Doc", d.rsplit('/').next().unwrap_or(d), d, d, PaletteAction::Doc(d.clone())));
     }
     if let Some(structure) = &ws.structure.data {
-        fn walk(dirs: &[crate::structure::DirectorySummary], out: &mut Vec<PaletteEntry>) {
+        fn walk(dirs: &[crate::structure::DirectorySummary], docs: &HashSet<&str>, out: &mut Vec<PaletteEntry>) {
             for d in dirs {
-                for f in &d.files {
-                    out.push(PaletteEntry {
-                        group: "File".into(),
-                        title: f.name.clone(),
-                        detail: f.path.clone(),
-                        haystack: f.path.clone(),
-                        action: PaletteAction::File(f.path.clone()),
-                    });
+                // Documents are listed above; "View source" opens their text.
+                for f in d.files.iter().filter(|f| !docs.contains(f.path.as_str())) {
+                    out.push(PaletteEntry::new("File", &f.name, &f.path, &f.path, PaletteAction::File(f.path.clone())));
                 }
-                walk(&d.subdirectories, out);
+                walk(&d.subdirectories, docs, out);
             }
         }
-        walk(&structure.directories, &mut out);
+        let docs: HashSet<&str> = ws.docs.iter().map(String::as_str).collect();
+        walk(&structure.directories, &docs, &mut out);
     }
     out
 }
@@ -224,7 +197,7 @@ pub fn refresh(ws: &mut Workspace) {
 
 /// Scores the entries against the query: best first, at most [`LIMIT`].
 pub fn refilter(p: &mut PaletteState) {
-    let q = p.query.trim();
+    let q = p.query.trim().to_lowercase();
     if q.is_empty() {
         p.matches = (0..p.entries.len().min(LIMIT)).collect();
         return;
@@ -234,8 +207,8 @@ pub fn refilter(p: &mut PaletteState) {
         .iter()
         .enumerate()
         .filter_map(|(i, e)| {
-            let by_title = fuzzy_score(q, &e.title);
-            let by_hay = fuzzy_score(q, &e.haystack).map(|s| s - 200.0);
+            let by_title = fuzzy_score(&q, &e.search.0);
+            let by_hay = fuzzy_score(&q, &e.search.1).map(|s| s - 200.0);
             by_title.into_iter().chain(by_hay).fold(None, |a: Option<f32>, s| Some(a.map_or(s, |x| x.max(s)))).map(|s| (s, i))
         })
         .collect();
@@ -324,8 +297,10 @@ mod tests {
 
     #[test]
     fn fuzzy_prefers_substring_then_subsequence() {
-        assert!(fuzzy_score("orph", "Orphan feature").unwrap() > fuzzy_score("ofe", "Orphan feature").unwrap());
-        assert!(fuzzy_score("zzz", "Orphan").is_none());
+        assert!(fuzzy_score("orph", "orphan feature").unwrap() > fuzzy_score("ofe", "orphan feature").unwrap());
+        assert!(fuzzy_score("zzz", "orphan").is_none());
+        // Letters that follow each other count for more than scattered ones.
+        assert!(fuzzy_score("xab", "x-ab").unwrap() > fuzzy_score("xab", "x-a-b").unwrap());
         assert_eq!(fuzzy_score("", "anything"), Some(0.0));
     }
 }

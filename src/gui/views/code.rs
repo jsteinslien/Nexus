@@ -6,6 +6,7 @@
 use gpui::prelude::*;
 use gpui::{div, px};
 use gpui_kit::component::input::Editor;
+use gpui_kit::TestSupportExt;
 
 use crate::gui::state::Workspace;
 use crate::gui::theme::{self, hsla, Btn, Look};
@@ -25,19 +26,23 @@ fn lines_label(start: usize, end: usize) -> String {
 /// Human name for a tree-sitter node kind in the preview.
 fn kind_label(node_type: &str) -> &'static str {
     match node_type {
-        "function_declaration" | "function_definition" | "function_item" | "generator_function_declaration" => "function",
-        "method_definition" => "method",
-        "class_declaration" | "class_definition" | "abstract_class_declaration" => "class",
+        "function_declaration" | "function_definition" | "function_item" | "generator_function_declaration" | "function_signature"
+        | "function_expression" | "arrow_function" | "generator_function" => "function",
+        "method_definition" | "method_signature" | "abstract_method_signature" => "method",
+        "class_declaration" | "class_definition" | "abstract_class_declaration" | "class_specifier" | "class" => "class",
         "interface_declaration" => "interface",
-        "type_alias_declaration" | "type_item" => "type",
-        "enum_declaration" | "enum_item" => "enum",
-        "struct_item" => "struct",
+        "type_alias_declaration" | "type_alias_statement" | "type_item" | "type_definition" | "alias_declaration" => "type",
+        "enum_declaration" | "enum_item" | "enum_specifier" => "enum",
+        "struct_item" | "struct_specifier" => "struct",
+        "union_item" | "union_specifier" => "union",
+        "concept_definition" => "concept",
+        "namespace_definition" | "internal_module" | "module" => "namespace",
         "impl_item" => "impl",
         "trait_item" => "trait",
         "mod_item" => "module",
-        "variable_declarator" | "public_field_definition" | "field_definition" | "assignment" => "",
+        "variable_declarator" | "public_field_definition" | "field_definition" | "assignment" | "assignment_expression" | "pair" | "declaration" => "",
         "const_item" | "static_item" => "constant",
-        "macro_definition" => "macro",
+        "macro_definition" | "preproc_def" | "preproc_function_def" => "macro",
         _ => "code",
     }
 }
@@ -99,6 +104,12 @@ fn file_view(ws: &Workspace, vx: &mut Vx) -> El {
         .child(path)
         .child(div().id("code-chips").flex_1().min_w_0().overflow_x_scroll().child(chips))
         .when(pane >= 640.0 && !hint.is_empty(), |r| r.child(ui::muted(hint).whitespace_nowrap().flex_none()))
+        .child(
+            ui::tip(ui::btn("Open in editor", Some(Message::OpenFileInEditor)), format!("Opens line {} in your editor", code.cursor_line + 1))
+                .whitespace_nowrap()
+                .flex_none()
+                .test_support(),
+        )
         .child(div().flex_none().child(ui::icon_btn(crate::gui::icons::Icon::Close, "Close file", Some(Message::CloseFile))));
 
     let mut col = ui::col().size_full().child(top).child(ui::rule_h());
@@ -221,5 +232,7 @@ mod tests {
         assert_eq!(lines_label(2, 8), "lines 3–9");
         assert_eq!(truncate("abcdef", 4), "abc…");
         assert_eq!(kind_label("function_item"), "function");
+        assert_eq!(kind_label("struct_specifier"), "struct");
+        assert_eq!(kind_label("preproc_def"), "macro");
     }
 }

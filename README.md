@@ -83,9 +83,12 @@ Both tools default to the current directory. The validator returns `0` for succe
 | Ctrl+1 through Ctrl+6 | Open Overview, Issues, Features, Roadmap, Docs, or Code |
 | Ctrl+N | Create an item in the current list |
 | Ctrl+F | Filter the current list |
-| Ctrl+S | Save changes |
-| Enter | Open the selected item as a full page |
-| Esc | Dismiss the active panel or close an unchanged item |
+| Ctrl+S | Save changes, from any view |
+| Up and Down | Move through the current list, board, or file tree |
+| Enter | Open the selected item as a full page, or save and continue when asked about unsaved changes |
+| Esc | Dismiss the active panel or notice, or close an unchanged item |
+| Ctrl+B | Show or hide the sidebar |
+| Ctrl+Q | Quit |
 
 ## Development
 

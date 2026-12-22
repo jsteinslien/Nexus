@@ -422,9 +422,18 @@ pub fn age_label(timestamp: &str, now: chrono::DateTime<chrono::Utc>) -> Option<
     })
 }
 
-pub fn matches_text(haystacks: &[&str], query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    q.is_empty() || haystacks.iter().any(|h| h.to_lowercase().contains(&q))
+/// A search text, prepared once for a whole list.
+pub struct TextQuery(String);
+
+impl TextQuery {
+    pub fn new(query: &str) -> Self {
+        TextQuery(query.trim().to_lowercase())
+    }
+
+    /// Whether any of the texts or labels contains the query, ignoring case.
+    pub fn matches(&self, texts: &[&str], labels: &[String]) -> bool {
+        self.0.is_empty() || texts.iter().any(|t| t.to_lowercase().contains(&self.0)) || labels.join(" ").to_lowercase().contains(&self.0)
+    }
 }
 
 #[cfg(test)]
@@ -513,8 +522,9 @@ mod tests {
 
     #[test]
     fn text_matching_is_case_insensitive_and_empty_matches() {
-        assert!(matches_text(&["Hello World"], "WORLD"));
-        assert!(matches_text(&[], "  "));
-        assert!(!matches_text(&["abc"], "zzz"));
+        assert!(TextQuery::new("WORLD").matches(&["Hello World"], &[]));
+        assert!(TextQuery::new(" Auth ").matches(&["x"], &["ui".into(), "auth".into()]));
+        assert!(TextQuery::new("  ").matches(&[], &[]));
+        assert!(!TextQuery::new("zzz").matches(&["abc"], &[]));
     }
 }

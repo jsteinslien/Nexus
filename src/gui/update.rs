@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-
 use crate::context;
 use crate::doclinks;
 use crate::items::{self, Link, LinkType};
@@ -129,16 +128,31 @@ fn reload_docs(path: &str, generation: u64) -> Task {
     )
 }
 
+/// Lists the documents again and re-reads the open one.
+fn refresh_docs(ws: &Workspace) -> Task {
+    let list = reload_docs(&ws.project.path, ws.generation);
+    let Some(doc) = &ws.docs_state.current else { return list };
+    let (path, file, root) = (doc.path.clone(), doc.path.clone(), ws.project.path.clone());
+    let read = Task::perform(blocking_result(move || project::read_file_at(&root, &file)), move |r| Message::DocLoaded(path, r));
+    Task::batch([list, read])
+}
+
 fn load_structure(path: &str, generation: u64) -> Task {
     let path = path.to_string();
-    Task::perform(blocking_result(move || structure::build_project_structure(&path)), move |r| {
+    Task::perform(blocking_result(move || structure::list_project_files(&path)), move |r| {
         Message::StructureLoaded(generation, r)
     })
 }
 
 fn reload_all(ws: &mut Workspace) -> Task {
     let (path, generation) = (ws.project.path.clone(), ws.generation);
-    Task::batch([reload_data(ws), reload_docs(&path, generation), load_structure(&path, generation)])
+    let mut tasks = vec![reload_data(ws), reload_docs(&path, generation)];
+    // A scan that is still running is as fresh as a new one would be.
+    if !ws.structure.loading {
+        ws.structure.loading = true;
+        tasks.push(load_structure(&path, generation));
+    }
+    Task::batch(tasks)
 }
 
 /// Checks every task anchor in the background. `seq` is the data load the
@@ -505,6 +519,7 @@ fn handle(app: &mut App, message: Message) -> Task {
             }
         }
         Message::BrowseConnect => Task::perform(pick_folder("Select project folder"), Message::ConnectPicked),
+        Message::ConnectPicked(Some(path)) if app.ws().is_some_and(|ws| ask_before_discarding(ws, None, Message::ConnectPicked(Some(path.clone())))) => Task::none(),
         Message::ConnectPicked(Some(path)) => match project::project_info(std::path::Path::new(&path)) {
             Ok(info) if info.initialized => app.open_workspace(info, None),
             Ok(info) => {
@@ -585,15 +600,14 @@ fn handle(app: &mut App, message: Message) -> Task {
                     return Task::none();
                 }
             }
-            app.screen = Screen::Start(StartScreen { mode: StartMode::Choose, form: StartState::default(), recent: Vec::new() });
+            // The list the project switcher had shows at once; a fresh one follows.
+            let recent = app.ws().map(|ws| std::mem::take(&mut ws.recent)).unwrap_or_default();
+            app.screen = Screen::Start(StartScreen { mode: StartMode::Choose, form: StartState::default(), recent });
             Task::perform(blocking(project::get_recent_projects), Message::RecentLoaded)
         }
         Message::SwitchProject => {
-            if let Some(ws) = app.ws() {
-                if ask_before_discarding(ws, None, Message::SwitchProject) {
-                    return Task::none();
-                }
-            }
+            // Unsaved edits are asked about once a folder is picked: cancelling
+            // the picker must not cost anything.
             Task::perform(pick_folder("Select project folder"), Message::ConnectPicked)
         }
         Message::InitializeProject => {
@@ -689,6 +703,8 @@ fn handle(app: &mut App, message: Message) -> Task {
                 Ok(data) => {
                     ws.data = data;
                     reconcile_editor(ws);
+                    // An emptied problem list must not swallow the next Escape.
+                    ws.health_open &= views::workspace::problem_count(ws) > 0;
                     views::palette::refresh(ws);
                     resolve_anchors(ws, seq)
                 }
@@ -741,14 +757,7 @@ fn handle(app: &mut App, message: Message) -> Task {
                 tasks.push(reload_data(ws));
             }
             if docs {
-                tasks.push(reload_docs(&ws.project.path, ws.generation));
-                if let Some(doc) = &ws.docs_state.current {
-                    let (path, root) = (doc.path.clone(), ws.project.path.clone());
-                    let p2 = path.clone();
-                    tasks.push(Task::perform(blocking_result(move || project::read_file_at(&root, &p2)), move |r| {
-                        Message::DocLoaded(path.clone(), r)
-                    }));
-                }
+                tasks.push(refresh_docs(ws));
             }
             Task::batch(tasks)
         }
@@ -768,6 +777,9 @@ fn handle(app: &mut App, message: Message) -> Task {
         Message::Ed(msg) => edit(app, msg),
         Message::ItemSaved(id, result) => {
             let Some(ws) = app.ws() else { return Task::none() };
+            // "Save" in the unsaved-changes dialog: what was asked for comes next.
+            let next = ws.after_save.take_if(|(saving, _)| *saving == id);
+            let shown = ws.item_shown();
             // The editor may have moved on to another item while the save ran.
             let editor = ws.editor.as_mut().filter(|ed| ed.base.id() == id);
             match result {
@@ -775,7 +787,11 @@ fn handle(app: &mut App, message: Message) -> Task {
                     upsert(&mut ws.data, &saved);
                     let note = format!("Saved \"{}\"", saved.title());
                     if let Some(ed) = editor {
-                        if plan::same_content_ignoring_timestamps(&ed.draft, &saved) {
+                        if !ed.saving && !ed.dirty() {
+                            // Opened while a status picked in the list was still being
+                            // written: nothing was typed, so show what is on disk now.
+                            ed.reset_to(saved);
+                        } else if plan::same_content_ignoring_timestamps(&ed.draft, &saved) {
                             // Take the saved version (fresh timestamps) without rebuilding
                             // the editor: the body cursor and half-typed link stay put.
                             ed.draft = saved.clone();
@@ -794,14 +810,22 @@ fn handle(app: &mut App, message: Message) -> Task {
                             ed.error = None;
                         }
                     }
-                    let reload = reload_after_write(ws);
-                    Task::batch([reload, app.toast(note)])
+                    let mut tasks = vec![reload_after_write(ws), app.toast(note)];
+                    if let Some((_, next)) = next {
+                        // Asks again when more was typed while the save ran.
+                        tasks.push(update(app, *next));
+                    }
+                    Task::batch(tasks)
                 }
                 Err(e) => {
                     match editor {
                         Some(ed) => {
                             ed.saving = false;
-                            ed.error = Some(e);
+                            ed.error = Some(e.clone());
+                            // The editor's own error line is out of sight.
+                            if !shown {
+                                app.fail(e);
+                            }
                         }
                         None => app.fail(e),
                     }
@@ -829,9 +853,13 @@ fn handle(app: &mut App, message: Message) -> Task {
                 Ok(item) => {
                     upsert(&mut ws.data, &item);
                     // Open the new item, unless that would throw away unsaved edits elsewhere.
-                    let keep_editor = ws.editor.as_ref().is_some_and(|e| e.dirty());
+                    let editing = ws.editor.as_ref().filter(|e| e.dirty()).map(|e| View::for_kind(e.base.kind()));
+                    let opened = editing.is_none() && !matches!(kind, QuickKind::FeatureTask | QuickKind::RoadmapFeature);
+                    let note = format!("Created \"{}\"", item.title());
                     let open_new = |ws: &mut Workspace, view: View, id: String| {
-                        if keep_editor {
+                        if editing == Some(view) {
+                            // The item being edited stays the selected one.
+                        } else if editing.is_some() {
                             match view {
                                 View::Issues => ws.selected_issue = Some(id),
                                 View::Features => ws.selected_feature = Some(id),
@@ -856,7 +884,9 @@ fn handle(app: &mut App, message: Message) -> Task {
                         }
                         QuickKind::FeatureTask | QuickKind::RoadmapFeature => ws.child_title.clear(),
                     }
-                    reload_after_write(ws)
+                    let reload = reload_after_write(ws);
+                    // An item that opens speaks for itself.
+                    if opened { reload } else { Task::batch([reload, app.toast(note)]) }
                 }
                 Err(e) => {
                     app.fail(e);
@@ -875,6 +905,10 @@ fn handle(app: &mut App, message: Message) -> Task {
                     IssueFilter::Feature(v) => ws.issues.feature = v,
                     IssueFilter::Label(v) => ws.issues.label = v,
                     IssueFilter::Sort(v) => ws.issues.sort = v,
+                    IssueFilter::ClearAll => {
+                        let new_title = std::mem::take(&mut ws.issues.new_title);
+                        ws.issues = IssueFilters { new_title, ..IssueFilters::default() };
+                    }
                     IssueFilter::Clear => {
                         let query = std::mem::take(&mut ws.issues.query);
                         let new_title = std::mem::take(&mut ws.issues.new_title);
@@ -925,6 +959,19 @@ fn handle(app: &mut App, message: Message) -> Task {
             ws.editor = None;
             update(app, *next)
         }
+        Message::SaveAndContinue => {
+            let Some(ws) = app.ws() else { return Task::none() };
+            let Some(Dialog::DiscardDraft { next, .. }) = ws.dialog.take() else { return Task::none() };
+            if ws.editor.as_ref().is_none_or(|e| !e.dirty()) {
+                return update(app, *next); // saved meanwhile
+            }
+            let save = save_open(app);
+            if let Some(ws) = app.ws() {
+                // Not when the save was refused (no title): the reason is shown instead.
+                ws.after_save = ws.editor.as_ref().filter(|e| e.saving).map(|e| (e.base.id().to_string(), next));
+            }
+            save
+        }
         Message::ConfirmDelete => {
             let Some(ws) = app.ws() else { return Task::none() };
             let Some(Dialog::DeleteItem { item, .. }) = ws.dialog.take() else { return Task::none() };
@@ -951,7 +998,7 @@ fn handle(app: &mut App, message: Message) -> Task {
                     }
                     let mut draft_note = None;
                     if ws.editor.as_ref().is_some_and(|e| gone.contains(e.base.id())) {
-                        ws.editor = None;
+                        close_editor(ws);
                     } else if let Some(ed) = ws.editor.as_mut() {
                         if ed.dirty() && !plan::strip_references(&mut ed.draft, &gone).is_empty() {
                             draft_note = Some(format!(" Links to it were removed from your unsaved \"{}\"; save to keep that.", ed.draft.title()));
@@ -1014,6 +1061,10 @@ fn handle(app: &mut App, message: Message) -> Task {
             // (checked first so a stale response is not even parsed).
             if ws.docs_state.requested.as_deref() != Some(path.as_str()) {
                 return Task::none();
+            }
+            // Re-read (the window got focus, a sibling file changed) but the same.
+            if ws.docs_state.current.as_ref().is_some_and(|d| d.path == path && d.error.is_none() && result.as_ref() == Ok(&d.source)) {
+                return jump_to_fragment(ws);
             }
             let (source, error) = match result {
                 Ok(text) => (text, None),
@@ -1127,7 +1178,8 @@ fn handle(app: &mut App, message: Message) -> Task {
             let selection = selection.filter(|(a, b)| *b <= code.source.len() && code.source.is_char_boundary(*a) && code.source.is_char_boundary(*b));
             match selection {
                 Some((start, end)) if end > start => {
-                    let title = code.create.as_ref().map(|c| c.title.clone()).unwrap_or_default();
+                    // A create that is running stays marked, so it cannot be sent twice.
+                    let (title, busy) = code.create.as_ref().map(|c| (c.title.clone(), c.busy)).unwrap_or_default();
                     let supported = crate::tree_sitter::SupportedLanguage::from_path(std::path::Path::new(&code.path))
                         != crate::tree_sitter::SupportedLanguage::Unknown;
                     let preview = if supported && code.tree.is_none() {
@@ -1136,7 +1188,7 @@ fn handle(app: &mut App, message: Message) -> Task {
                     } else {
                         crate::tree_sitter::CodeAnchor::preview(code.tree.as_ref(), &code.source, start..end)
                     };
-                    code.create = Some(CreateTaskForm { title, range: Some((start, end)), preview, busy: false });
+                    code.create = Some(CreateTaskForm { title, range: Some((start, end)), preview, busy });
                 }
                 _ => {
                     // Deselected: never keep a range that is no longer highlighted.
@@ -1198,11 +1250,12 @@ fn handle(app: &mut App, message: Message) -> Task {
             let Some(ws) = app.ws() else { return Task::none() };
             match result {
                 Ok(item) => {
-                    if let Some(code) = &mut ws.code {
+                    // Another file or task may have been picked while this ran.
+                    if let Some(code) = ws.code.as_mut().filter(|c| c.reanchor.as_deref() == Some(item.id())) {
                         code.create = None;
                         code.reanchor = None;
                     }
-                    let first = ws.anchor_target.take().is_some_and(|id| id == item.id());
+                    let first = ws.anchor_target.take_if(|id| *id == item.id()).is_some();
                     ws.anchor_ok.insert(item.id().to_string(), true);
                     upsert(&mut ws.data, &item);
                     let reload = reload_after_write(ws);
@@ -1245,7 +1298,9 @@ fn handle(app: &mut App, message: Message) -> Task {
                 }
                 _ => Task::none(),
             };
-            Task::batch([anchors, refresh])
+            // Documents outside the watched folders (a package's README, say).
+            let docs = if ws.view == View::Docs { refresh_docs(ws) } else { Task::none() };
+            Task::batch([anchors, refresh, docs])
         }
         Message::FileRefreshed(path, result) => {
             let Some(code) = app.ws().and_then(|w| w.code.as_mut()) else { return Task::none() };
@@ -1262,7 +1317,7 @@ fn handle(app: &mut App, message: Message) -> Task {
             let Some(ws) = app.ws() else { return Task::none() };
             match result {
                 Ok(item) => {
-                    if let Some(code) = &mut ws.code {
+                    if let Some(code) = ws.code.as_mut().filter(|c| c.create.as_ref().is_some_and(|f| f.busy)) {
                         code.create = None;
                     }
                     upsert(&mut ws.data, &item);
@@ -1312,6 +1367,17 @@ fn handle(app: &mut App, message: Message) -> Task {
                     Err(e) => Message::Error(e),
                 },
             )
+        }
+
+        Message::OpenFileInEditor => {
+            let Some(ws) = app.ws() else { return Task::none() };
+            let Some(code) = ws.code.as_ref().filter(|c| !c.opening) else { return Task::none() };
+            let (root, path, line) = (ws.project.path.clone(), code.path.clone(), code.cursor_line + 1);
+            let command = ws.editor_command.clone();
+            Task::perform(blocking_result(move || project::open_in_editor(&root, &path, line, command.as_deref())), |r| match r {
+                Ok(()) => Message::Noop,
+                Err(e) => Message::Error(e),
+            })
         }
 
         // ---- structure --------------------------------------------------------
@@ -1432,9 +1498,21 @@ fn handle_shortcut(app: &mut App, shortcut: Shortcut) -> Task {
         }
         return Task::effect(if shortcut == Shortcut::FocusNext { Effect::FocusNext } else { Effect::FocusPrevious });
     }
+    if let (Screen::Start(s), Shortcut::Escape) = (&mut app.screen, shortcut) {
+        // The start screen: the error first, then the "Initialize?" question.
+        if app.error.take().is_none() && s.form.busy.is_none() {
+            s.form.pending_init = None;
+        }
+        return Task::none();
+    }
+    let has_error = app.error.is_some();
     let Some(ws) = app.ws() else { return Task::none() };
     match shortcut {
         Shortcut::Palette => {
+            // Not over a question that is waiting for an answer.
+            if ws.dialog.is_some() {
+                return Task::none();
+            }
             if ws.palette.is_some() {
                 ws.palette = None;
                 Task::none()
@@ -1449,10 +1527,8 @@ fn handle_shortcut(app: &mut App, shortcut: Shortcut) -> Task {
             if ws.view == View::Code && ws.code.as_ref().is_some_and(|c| c.create.is_some()) {
                 return update(app, Message::CodeCreateSubmit);
             }
-            if ws.editor.is_some() && matches!(ws.view, View::Issues | View::Features | View::Roadmap) {
-                return edit(app, EdMsg::Save);
-            }
-            Task::none()
+            // From any view: unsaved edits elsewhere are announced on all of them.
+            save_open(app)
         }
         Shortcut::New => {
             if ws.palette.is_some() || ws.dialog.is_some() {
@@ -1466,7 +1542,9 @@ fn handle_shortcut(app: &mut App, shortcut: Shortcut) -> Task {
                 }
                 return Task::batch([nav, Task::effect(Effect::Focus(Field::QuickAdd))]);
             }
-            ws.item_page = false;
+            if !leave_page(ws, Message::Key(Shortcut::New)) {
+                return Task::none();
+            }
             ws.quick_open = true;
             Task::effect(Effect::Focus(Field::QuickAdd))
         }
@@ -1475,7 +1553,12 @@ fn handle_shortcut(app: &mut App, shortcut: Shortcut) -> Task {
                 return Task::none();
             }
             match ws.view {
-                View::Issues | View::Features | View::Docs | View::Code => Task::effect(Effect::Focus(Field::Search)),
+                View::Issues | View::Features | View::Docs | View::Code => {
+                    if !leave_page(ws, Message::Key(Shortcut::Find)) {
+                        return Task::none();
+                    }
+                    Task::effect(Effect::Focus(Field::Search))
+                }
                 _ => update(app, Message::OpenPalette),
             }
         }
@@ -1496,6 +1579,9 @@ fn handle_shortcut(app: &mut App, shortcut: Shortcut) -> Task {
             update(app, Message::ToggleSidebar)
         }
         Shortcut::Open => {
+            if ws.palette.is_none() && matches!(ws.dialog, Some(Dialog::DiscardDraft { .. })) {
+                return update(app, Message::SaveAndContinue);
+            }
             if ws.palette.is_some() || ws.dialog.is_some() {
                 return Task::none();
             }
@@ -1505,16 +1591,18 @@ fn handle_shortcut(app: &mut App, shortcut: Shortcut) -> Task {
             Task::none()
         }
         Shortcut::Escape => {
-            // Close the topmost overlay: the palette, then a dialog, then the code create bar.
+            // Close the topmost overlay: the palette, then a dialog, an error, a panel, a form.
             if ws.palette.is_some() {
                 ws.palette = None;
             } else if ws.dialog.is_some() {
                 ws.dialog = None;
+            } else if has_error {
+                app.error = None;
             } else if ws.health_open {
                 ws.health_open = false;
             } else if ws.card_drag.is_some() {
                 ws.card_drag = None;
-            } else if let Some(code) = ws.code.as_mut().filter(|c| c.create.as_ref().is_some_and(|f| !f.busy)) {
+            } else if let Some(code) = ws.code.as_mut().filter(|c| ws.view == View::Code && c.create.as_ref().is_some_and(|f| !f.busy)) {
                 code.create = None;
             } else if ws.quick_open && matches!(ws.view, View::Issues | View::Features | View::Roadmap) && !ws.page_shown() {
                 ws.quick_open = false;
@@ -1553,7 +1641,8 @@ pub(crate) fn visible_keys(ws: &Workspace) -> Vec<String> {
         View::Features => views::features::grouped(ws).into_iter().flat_map(|(_, m)| m.into_iter().map(|f| f.id.clone())).collect(),
         View::Roadmap => ws.data.sorted_roadmap().iter().map(|r| r.id.clone()).collect(),
         View::Docs => views::docs::grouped(ws).into_values().flatten().cloned().collect(),
-        _ => Vec::new(),
+        View::Code => views::structure::visible_files(ws).iter().map(|f| f.path.clone()).collect(),
+        View::Overview => Vec::new(),
     }
 }
 
@@ -1562,7 +1651,12 @@ pub(crate) fn visible_keys(ws: &Workspace) -> Vec<String> {
 /// edits (an arrow key must not trigger a "discard changes?" prompt).
 fn move_selection(app: &mut App, step: i32) -> Task {
     let Some(ws) = app.ws() else { return Task::none() };
-    if ws.editor.as_ref().is_some_and(|e| e.dirty()) {
+    let unsaved = match ws.view {
+        View::Docs => false,
+        View::Code => ws.code.as_ref().and_then(|c| c.create.as_ref()).is_some_and(|f| f.busy || !f.title.trim().is_empty()),
+        _ => ws.editor.as_ref().is_some_and(|e| e.dirty()),
+    };
+    if unsaved {
         return Task::none();
     }
     let keys = visible_keys(ws);
@@ -1571,6 +1665,7 @@ fn move_selection(app: &mut App, step: i32) -> Task {
     }
     let current = match ws.view {
         View::Docs => ws.docs_state.requested.clone(),
+        View::Code => ws.code.as_ref().map(|c| c.path.clone()),
         v => ws.selected_for(v).cloned(),
     };
     let index = match current.and_then(|c| keys.iter().position(|k| *k == c)) {
@@ -1581,6 +1676,8 @@ fn move_selection(app: &mut App, step: i32) -> Task {
     let view = ws.view;
     let open = match view {
         View::Docs => open_doc(app, key.clone(), None),
+        View::Code if ws.code.as_ref().is_some_and(|c| c.path == key) => Task::none(),
+        View::Code => update(app, Message::OpenFile(key.clone(), None)),
         _ => update(app, Message::Select(view, Some(key.clone()))),
     };
     Task::batch([open, Task::effect(Effect::Reveal(Pane::List, key))])
@@ -1606,7 +1703,7 @@ fn run_command(app: &mut App, command: views::palette::Command) -> Task {
     ws.palette = None;
     let new_in = |app: &mut App, view: View| {
         let nav = update(app, Message::Navigate(view));
-        Task::batch([nav, Task::effect(Effect::Focus(Field::QuickAdd))])
+        Task::batch([nav, handle_shortcut(app, Shortcut::New)])
     };
     match command {
         C::NewIssue => new_in(app, View::Issues),
@@ -1614,7 +1711,20 @@ fn run_command(app: &mut App, command: views::palette::Command) -> Task {
         C::NewRoadmapItem => new_in(app, View::Roadmap),
         C::Search => handle_shortcut(app, Shortcut::Find),
         C::Save => handle_shortcut(app, Shortcut::Save),
-        C::CopyContext => match ws.editor.as_ref().map(|e| e.base.clone()) {
+        C::OpenInEditor => match (&ws.code, ws.view) {
+            (Some(_), View::Code) => update(app, Message::OpenFileInEditor),
+            _ => match ws.editor.as_ref().map(|e| &e.base) {
+                Some(Item::Task(t)) if t.anchor.is_some() => {
+                    let id = t.id.clone();
+                    update(app, Message::OpenInEditor(id))
+                }
+                _ => {
+                    app.fail("Open a file in the Code view, or a task that is anchored to code, first.");
+                    Task::none()
+                }
+            },
+        },
+        C::CopyContext => match ws.editor.as_ref().map(|e| e.draft.clone()) {
             Some(item) => update(app, Message::CopyContext(item)),
             None => {
                 app.fail("Open an issue, feature or roadmap item first.");
@@ -1622,8 +1732,8 @@ fn run_command(app: &mut App, command: views::palette::Command) -> Task {
             }
         },
         C::Reload => {
-            let (path, generation) = (ws.project.path.clone(), ws.generation);
-            Task::batch([reload_data(ws), reload_docs(&path, generation), load_structure(&path, generation)])
+            let reload = reload_all(ws);
+            Task::batch([reload, app.toast("Reloading the project".to_string())])
         }
         C::ToggleSidebar => update(app, Message::ToggleSidebar),
         C::EditorCommand => {
@@ -1657,6 +1767,37 @@ fn select(ws: &mut Workspace, view: View, id: Option<String>) {
     ws.editor = id.and_then(|id| ws.data.find(&id)).map(EditorState::new);
 }
 
+/// Closes the editor because its item is gone; the next item opens as usual.
+fn close_editor(ws: &mut Workspace) {
+    ws.editor = None;
+    ws.item_page = false;
+}
+
+/// Saves the open item, from any view. A refusal the editor would explain is
+/// raised as a notice when the editor is not on screen.
+fn save_open(app: &mut App) -> Task {
+    let task = edit(app, EdMsg::Save);
+    let hidden = app.ws().filter(|ws| !ws.item_shown()).and_then(|ws| ws.editor.as_ref()).filter(|e| !e.saving && e.dirty());
+    if let Some(reason) = hidden.and_then(|e| e.error.clone()) {
+        app.fail(reason);
+    }
+    task
+}
+
+/// Brings back the list behind an item page. Without room for the item
+/// window beside it the item closes, which asks about unsaved edits first
+/// (`false`: it asked, and runs `next` afterwards).
+fn leave_page(ws: &mut Workspace, next: Message) -> bool {
+    if ws.page_shown() && !ws.window_fits() {
+        if ask_before_discarding(ws, None, next) {
+            return false;
+        }
+        finish_close(ws);
+    }
+    ws.item_page = false;
+    true
+}
+
 /// If leaving the open editor (for anything other than item `target`) would
 /// drop unsaved edits, shows a "discard changes?" dialog that runs `next` on
 /// confirmation, and returns `true`. The caller must then do nothing else.
@@ -1678,8 +1819,9 @@ fn ask_to_initialize(app: &mut App, info: ProjectInfo) {
         s.form.pending_upgrade_from = upgrade;
         return;
     }
+    let recent = app.ws().map(|ws| std::mem::take(&mut ws.recent)).unwrap_or_default();
     let form = StartState { pending_init: Some(info), pending_upgrade_from: upgrade, ..Default::default() };
-    app.screen = Screen::Start(StartScreen { mode: StartMode::Connect, form, recent: Vec::new() });
+    app.screen = Screen::Start(StartScreen { mode: StartMode::Connect, form, recent });
 }
 
 fn open_item(app: &mut App, id: &str) -> Task {
@@ -1796,7 +1938,9 @@ fn handle_link(app: &mut App, base: LinkBase, uri: &str) -> Task {
     if ws.docs.contains(&target) {
         open_doc(app, target, fragment)
     } else if !target.is_empty() {
-        update(app, Message::OpenFile(target, None))
+        // `src/a.ts#L10` opens at line 10.
+        let line = fragment.as_deref().and_then(doclinks::line_fragment);
+        update(app, Message::OpenFile(target, line))
     } else {
         app.fail(format!("Cannot open link: {uri}"));
         Task::none()
@@ -1821,7 +1965,7 @@ fn reconcile_editor(ws: &mut Workspace) {
             ed.missing = true;
         }
         None => {
-            ws.editor = None;
+            close_editor(ws);
             for sel in [&mut ws.selected_issue, &mut ws.selected_feature, &mut ws.selected_roadmap] {
                 *sel = sel.take().filter(|id| ws.data.kind_of(id).is_some());
             }
@@ -1833,7 +1977,13 @@ fn reconcile_editor(ws: &mut Workspace) {
                 return;
             }
             if ed.dirty() {
-                ed.stale = true;
+                // Only re-stamped (a rebase, a formatter): nothing to choose between.
+                if plan::same_content_ignoring_timestamps(&fresh, &ed.base) {
+                    ed.base = fresh;
+                    ed.stale = false;
+                } else {
+                    ed.stale = true;
+                }
             } else {
                 ed.reset_to(fresh);
             }
@@ -2177,7 +2327,7 @@ fn edit(app: &mut App, msg: EdMsg) -> Task {
             Some(fresh) => ed.reset_to(fresh),
             None if ed.missing => {
                 // "Discard mine" for an item that is gone from disk: close it.
-                ws.editor = None;
+                close_editor(ws);
                 for sel in [&mut ws.selected_issue, &mut ws.selected_feature, &mut ws.selected_roadmap] {
                     *sel = sel.take().filter(|id| ws.data.kind_of(id).is_some());
                 }
@@ -2259,14 +2409,11 @@ fn open_link(app: &mut App, link: Link) -> Task {
         }
         LinkType::Doc => {
             let path = link.path.unwrap_or_default();
-            let (file, fragment) = match path.split_once('#') {
-                Some((f, frag)) => (f.to_string(), Some(frag.to_string())),
-                None => (path, None),
-            };
-            if ws.docs.contains(&file) {
-                open_doc(app, file, fragment)
-            } else {
-                update(app, Message::OpenFile(file, None))
+            let fragment = path.split_once('#').map(|(_, f)| f.to_string());
+            let mut candidates = doclinks::link_path_candidates(&path);
+            match candidates.iter().find(|c| ws.docs.contains(c)).cloned() {
+                Some(file) => open_doc(app, file, fragment),
+                None => update(app, Message::OpenFile(candidates.pop().unwrap_or(path), None)),
             }
         }
         LinkType::File => match link.path {

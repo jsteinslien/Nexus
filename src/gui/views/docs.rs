@@ -186,11 +186,12 @@ pub fn view(ws: &Workspace, vx: &mut Vx) -> El {
     ui::master_detail(ws.list_width, list, detail, "Select a document to read it.").into_any_element()
 }
 
+/// Items with a link to `path` (with or without a `#heading`).
 fn backlinks(ws: &Workspace, path: &str) -> Vec<(&'static str, String, String)> {
     let linked = |links: &[crate::items::Link]| {
         links.iter().any(|l| {
             matches!(l.link_type, crate::items::LinkType::Doc | crate::items::LinkType::File)
-                && l.path.as_deref().map(|p| p.split('#').next().unwrap_or(p)) == Some(path)
+                && l.path.as_deref().is_some_and(|p| doclinks::link_path_candidates(p).iter().any(|c| c == path))
         })
     };
     let mut out = Vec::new();

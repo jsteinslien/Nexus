@@ -90,6 +90,23 @@ pub fn find_project_root(path_str: &str) -> String {
     path_str.to_string()
 }
 
+/// The project folder `path` belongs to: itself when it has a `.nexus/`, else
+/// the nearest parent folder with one inside the same Git work tree. Keeps
+/// `nexus src/` from offering to set up a second project in a subfolder, while
+/// a `.nexus/` outside the repository (in $HOME, say) is never picked up.
+pub fn enclosing_project(path: &std::path::Path) -> std::path::PathBuf {
+    let Ok(start) = path.canonicalize() else { return path.to_path_buf() };
+    for dir in start.ancestors() {
+        if dir.join(nexus_folder::NEXUS_DIR_NAME).is_dir() {
+            return dir.to_path_buf();
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    start
+}
+
 /// Whether the folder can be opened without a schema upgrade.
 pub fn is_initialized_project(path: &std::path::Path) -> bool {
     matches!(nexus_folder::open(path), Ok(nexus_folder::NexusFolder::Valid { .. }))
@@ -176,7 +193,13 @@ pub fn path_to_project_info(path_str: &str) -> Option<ProjectInfo> {
 }
 
 pub fn project_info(path: &std::path::Path) -> Result<ProjectInfo, String> {
-    let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+    let canonical = path.canonicalize().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("{} does not exist. It may have been moved, renamed or deleted.", path.display()),
+        _ => format!("Could not open {}: {e}", path.display()),
+    })?;
+    if !canonical.is_dir() {
+        return Err(format!("{} is a file. Open the project folder it is in.", path.display()));
+    }
     let name = canonical
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -473,6 +496,8 @@ pub fn delete_task(project_path: &str, id: &str) -> Result<(), String> {
     items::validate_id(id)?;
     let project_canonical = project_root(project_path)?;
     let root_path = items::entity_path::<task::Task>(&project_canonical, id)?;
+    // Never delete through a linked folder: it could be anywhere on disk.
+    items::check_entity_dir::<task::Task>(&project_canonical)?;
     if !root_path.is_file() {
         return Err(format!("Task file not found: {}", id));
     }
@@ -815,6 +840,45 @@ pub fn load_project_data(project_path: &str) -> Result<store::ProjectData, Strin
 #[cfg(test)]
 mod init_tests {
     use super::*;
+
+    #[test]
+    fn subfolders_open_the_project_around_them() {
+        let root = temp_project_root("enclosing").canonicalize().unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src/deep")).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        // A `.nexus/` outside the repository is not this project's.
+        fs::create_dir_all(root.join(".nexus")).unwrap();
+        assert_eq!(enclosing_project(&repo.join("src")), repo.join("src"));
+        fs::create_dir_all(repo.join(".nexus")).unwrap();
+        assert_eq!(enclosing_project(&repo.join("src/deep")), repo);
+        assert_eq!(enclosing_project(&repo), repo);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_a_missing_folder_or_a_file_says_so() {
+        let root = temp_project_root("notfolder");
+        let missing = project_info(&root.join("gone")).unwrap_err();
+        assert!(missing.contains("does not exist") && missing.contains("gone"), "{missing}");
+        fs::write(root.join("a.txt"), "x").unwrap();
+        assert!(project_info(&root.join("a.txt")).unwrap_err().contains("is a file"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tasks_are_never_deleted_through_a_linked_folder() {
+        let root = temp_project_root("linkdelete");
+        let outside = temp_project_root("linkdelete_outside");
+        fs::write(outside.join("t1.json"), r#"{"id":"t1","title":"T"}"#).unwrap();
+        fs::create_dir_all(root.join(".nexus")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".nexus/tasks")).unwrap();
+        assert!(delete_task(root.to_str().unwrap(), "t1").unwrap_err().contains("symbolic link"));
+        assert!(outside.join("t1.json").exists());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
 
     fn temp_project_root(name: &str) -> std::path::PathBuf {
         let now = std::time::SystemTime::now()

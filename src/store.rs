@@ -109,16 +109,17 @@ pub fn validate(
         }
     }
 
-    let task_ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
-    let feature_ids: Vec<&str> = features.iter().map(|f| f.id.as_str()).collect();
-    let roadmap_ids: Vec<&str> = roadmap.iter().map(|r| r.id.as_str()).collect();
+    // Looked up by id: a linear search per reference is quadratic in the project.
+    let parents: HashMap<&str, Option<&str>> = tasks.iter().map(|t| (t.id.as_str(), t.parent_id.as_deref())).collect();
+    let depends: HashMap<&str, &[String]> = features.iter().map(|f| (f.id.as_str(), f.depends_on.as_slice())).collect();
+    let roadmap_ids: HashSet<&str> = roadmap.iter().map(|r| r.id.as_str()).collect();
 
     for t in tasks {
         let e = "task";
         if let Some(parent) = &t.parent_id {
             if parent == &t.id {
                 out.push(issue(Severity::Error, e, &t.id, "parent_id points at itself".into()));
-            } else if !task_ids.contains(&parent.as_str()) {
+            } else if !parents.contains_key(parent.as_str()) {
                 out.push(issue(
                     Severity::Error,
                     e,
@@ -128,7 +129,7 @@ pub fn validate(
             }
         }
         // A self-parent is reported above; only look for longer loops.
-        if t.parent_id.as_deref() != Some(t.id.as_str()) && parent_chain_has_cycle(tasks, &t.id) {
+        if t.parent_id.as_deref() != Some(t.id.as_str()) && parent_chain_has_cycle(&parents, &t.id) {
             out.push(issue(
                 Severity::Error,
                 e,
@@ -142,7 +143,7 @@ pub fn validate(
         for blocked in &t.blocks {
             if blocked == &t.id {
                 out.push(issue(Severity::Warning, e, &t.id, "blocks itself".into()));
-            } else if !task_ids.contains(&blocked.as_str()) {
+            } else if !parents.contains_key(blocked.as_str()) {
                 out.push(issue(
                     Severity::Error,
                     e,
@@ -152,7 +153,7 @@ pub fn validate(
             }
         }
         if let Some(feature) = &t.feature_id {
-            if !feature_ids.contains(&feature.as_str()) {
+            if !depends.contains_key(feature.as_str()) {
                 out.push(issue(
                     Severity::Error,
                     e,
@@ -167,7 +168,7 @@ pub fn validate(
     for f in features {
         let e = "feature";
         if let Some(r) = &f.roadmap_id {
-            if !roadmap_ids.contains(&r.as_str()) {
+            if !roadmap_ids.contains(r.as_str()) {
                 out.push(issue(
                     Severity::Error,
                     e,
@@ -180,7 +181,7 @@ pub fn validate(
         // flagging, but nothing breaks on them, so they are warnings
         // (`nexus-validate` still exits 0). Parent cycles above are errors:
         // they break the task hierarchy.
-        if depends_on_cycle(features, &f.id) {
+        if depends_on_cycle(&depends, &f.id) {
             out.push(issue(
                 Severity::Warning,
                 e,
@@ -191,7 +192,7 @@ pub fn validate(
         for dep in &f.depends_on {
             if dep == &f.id {
                 out.push(issue(Severity::Warning, e, &f.id, "depends_on itself".into()));
-            } else if !feature_ids.contains(&dep.as_str()) {
+            } else if !depends.contains_key(dep.as_str()) {
                 out.push(issue(
                     Severity::Error,
                     e,
@@ -211,42 +212,38 @@ pub fn validate(
 }
 
 /// True when following `parent_id` upward from `start` comes back to `start`.
-fn parent_chain_has_cycle(tasks: &[Task], start: &str) -> bool {
-    let parent_of = |id: &str| tasks.iter().find(|t| t.id == id).and_then(|t| t.parent_id.clone());
-    let mut seen: HashSet<String> = HashSet::new();
+fn parent_chain_has_cycle(parents: &HashMap<&str, Option<&str>>, start: &str) -> bool {
+    let parent_of = |id: &str| parents.get(id).copied().flatten();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut current = parent_of(start);
     while let Some(id) = current {
         if id == start {
             return true;
         }
-        if !seen.insert(id.clone()) {
+        if !seen.insert(id) {
             return false; // a loop further up that does not include `start`
         }
-        current = parent_of(&id);
+        current = parent_of(id);
     }
     false
 }
 
 /// True when `start` can reach itself through `depends_on` (longer than a self-reference).
-fn depends_on_cycle(features: &[Feature], start: &str) -> bool {
-    let deps_of = |id: &str| -> Vec<String> {
-        features.iter().find(|f| f.id == id).map(|f| f.depends_on.clone()).unwrap_or_default()
-    };
-    let mut stack: Vec<String> = deps_of(start).into_iter().filter(|d| d != start).collect();
-    let mut seen: HashSet<String> = HashSet::new();
+fn depends_on_cycle(depends: &HashMap<&str, &[String]>, start: &str) -> bool {
+    let deps_of = |id: &str| depends.get(id).copied().unwrap_or_default().iter().map(String::as_str);
+    let mut stack: Vec<&str> = deps_of(start).filter(|d| *d != start).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
     while let Some(id) = stack.pop() {
         if id == start {
             return true;
         }
-        if seen.insert(id.clone()) {
-            stack.extend(deps_of(&id));
+        if seen.insert(id) {
+            stack.extend(deps_of(id));
         }
     }
     false
 }
 
-/// Anchor paths must be repo-relative so they work on every machine and can
-/// never point outside the project.
 /// Not a portable repo-relative path: absolute (`/x`, `C:\x`, `\\server`)
 /// or escaping with `..`, checked with both separators whatever the OS.
 pub fn escapes_repo(path: &str) -> bool {
@@ -255,6 +252,8 @@ pub fn escapes_repo(path: &str) -> bool {
     path.starts_with('/') || path.starts_with('\\') || drive || path.split(['/', '\\']).any(|c| c == "..")
 }
 
+/// Anchor paths must be repo-relative so they work on every machine and can
+/// never point outside the project.
 fn check_anchor_path(entity: &str, id: &str, at: &str, path: &str, out: &mut Vec<ValidationIssue>) {
     if path.is_empty() || escapes_repo(path) {
         out.push(issue(
@@ -285,16 +284,15 @@ fn check_links(
                     format!("{} ({:?}) needs a path", at, link.link_type),
                 )),
                 Some(path) => {
-                    let file_part = path.split('#').next().unwrap_or(path);
-                    let p = Path::new(file_part);
-                    if escapes_repo(&p.to_string_lossy()) {
+                    let candidates = crate::doclinks::link_path_candidates(path);
+                    if candidates.iter().any(|c| escapes_repo(c)) {
                         out.push(issue(
                             Severity::Error,
                             entity,
                             id,
                             format!("{} path {:?} must be repo-relative without '..'", at, path),
                         ));
-                    } else if !project_root.join(p).exists() {
+                    } else if !candidates.iter().any(|c| project_root.join(c).exists()) {
                         out.push(issue(
                             Severity::Warning,
                             entity,
@@ -439,6 +437,24 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.severity == Severity::Error && i.message.contains("both")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn links_to_encoded_and_hash_paths_are_found() {
+        let root = temp_root("linkpaths");
+        std::fs::create_dir_all(root.join("C#")).unwrap();
+        std::fs::write(root.join("C#/Main.cs"), "x").unwrap();
+        std::fs::write(root.join("my notes.md"), "# Hi").unwrap();
+        let mut t = task("task-1");
+        t.links = serde_json::from_str(
+            r##"[{"type":"file","path":"C#/Main.cs"},{"type":"doc","path":"my%20notes.md#hi"},{"type":"doc","path":"%2e%2e/secret.md"}]"##,
+        )
+        .unwrap();
+        save_entity(&root, &mut t).unwrap();
+        let issues = load_project_data(&root).issues;
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].severity == Severity::Error && issues[0].message.contains("links[2]"), "{issues:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

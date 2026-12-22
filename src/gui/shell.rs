@@ -14,6 +14,7 @@ use gpui_kit::component::input::{EditorState, Position};
 use gpui_kit::component::Theme;
 
 use super::icons::NexusAssets;
+use super::state::Dialog;
 use super::task::{Effect, Field};
 use super::theme::{self, hsla};
 use super::ui::{self, FieldTarget, UiState, Vx};
@@ -33,6 +34,8 @@ pub struct Shell {
     code_reported: (Option<(usize, usize)>, usize),
     code_sub: Option<Subscription>,
     title: String,
+    /// What had focus before a question took over the keyboard.
+    focus_before: Option<Option<gpui::FocusHandle>>,
     _subs: Vec<Subscription>,
 }
 
@@ -74,6 +77,8 @@ fn apply_theme(cx: &mut gpui::App) {
         t.mono_font_size = px(theme::SIZE_META);
         t.radius = px(theme::RADIUS_CONTROL);
         t.radius_lg = px(theme::RADIUS_PANEL);
+        // Line numbers use the app's background, not the library's near-black.
+        std::sync::Arc::make_mut(&mut t.highlight_theme).style.editor_gutter_background = Some(hsla(theme::BG));
         let c = &mut t.colors;
         c.background = hsla(theme::BG);
         c.foreground = hsla(theme::TEXT);
@@ -135,6 +140,7 @@ impl Shell {
             code_reported: (None, 0),
             code_sub: None,
             title: String::new(),
+            focus_before: None,
             _subs: subs,
         };
         shell.run(task, cx);
@@ -271,11 +277,11 @@ impl Shell {
                 Effect::FocusNext => window.defer(cx, |window, cx| window.focus_next(cx)),
                 Effect::FocusPrevious => window.defer(cx, |window, cx| window.focus_prev(cx)),
                 Effect::Reveal(pane, key) => {
-                    if let Some(index) = self.ui.row_index(pane, &key) {
-                        if let Some(scroll) = self.ui.scroll(pane) {
-                            scroll.scroll_to_item(index);
-                        }
+                    if !self.ui.reveal(pane, &key) {
+                        self.pending.push(Effect::Reveal(pane, key));
                     }
+                    // Rows around the new position are drawn next frame (`LazyRows`).
+                    window.request_animation_frame();
                 }
                 Effect::ScrollTop(pane) => {
                     if let Some(scroll) = self.ui.scroll(pane) {
@@ -288,6 +294,20 @@ impl Shell {
                     }
                 }
                 Effect::Copy(_) | Effect::Exit => {}
+            }
+        }
+    }
+
+    /// While a yes/no question is up, typing must not reach the field behind
+    /// it; the field gets its focus back when the question is answered.
+    fn sync_question_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asking = matches!(&self.app.screen, Screen::Workspace(ws) if matches!(ws.dialog, Some(Dialog::DiscardDraft { .. } | Dialog::DeleteItem { .. })));
+        if asking && self.focus_before.is_none() {
+            self.focus_before = Some(window.focused(cx));
+            window.blur(cx);
+        } else if !asking {
+            if let Some(Some(handle)) = self.focus_before.take() {
+                window.focus(&handle, cx);
             }
         }
     }
@@ -367,7 +387,12 @@ fn shortcut_for(shell: &Entity<Shell>, event: &KeystrokeEvent, window: &mut Wind
     }) || shell.ui.single_line_focused(window, cx);
     let multi_line = shell.ui.multi_line_focused(window, cx);
     let ours = focused.is_none() || single_line || multi_line;
-    let window_open = matches!(&shell.app.screen, Screen::Workspace(ws) if ws.window_shown() && ws.palette.is_none() && ws.dialog.is_none());
+    // Enter opens the item in the window as a page, or answers "Save changes first?".
+    let window_open = matches!(&shell.app.screen, Screen::Workspace(ws) if ws.palette.is_none()
+        && match &ws.dialog {
+            None => ws.window_shown(),
+            Some(dialog) => matches!(dialog, Dialog::DiscardDraft { .. }),
+        });
     match key {
         "escape" if ours => Some(Shortcut::Escape),
         "up" | "down" if focused.is_none() || single_line => Some(if key == "up" { Shortcut::Up } else { Shortcut::Down }),
@@ -403,6 +428,7 @@ impl Render for Shell {
             self.title = title;
         }
         self.sync_code(window, cx);
+        self.sync_question_focus(window, cx);
 
         self.ui.begin_frame();
         let root = {

@@ -269,7 +269,7 @@ fn refuse_symlink(path: &Path) -> Result<(), String> {
 }
 
 /// Fails if `.nexus/` or `.nexus/<DIR>/` is a symbolic link.
-fn check_entity_dir<T: Entity>(project_root: &Path) -> Result<(), String> {
+pub(crate) fn check_entity_dir<T: Entity>(project_root: &Path) -> Result<(), String> {
     refuse_symlink(&project_root.join(NEXUS_DIR))?;
     refuse_symlink(&entity_dir::<T>(project_root))
 }

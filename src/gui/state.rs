@@ -247,8 +247,11 @@ impl EditorState {
         }
     }
 
+    /// Whether anything the user typed differs from the version it started
+    /// from. Timestamps do not count: a save re-stamps the base, not the draft.
     pub fn dirty(&self) -> bool {
-        !crate::plan::same_content(&self.draft, &self.base)
+        // Equal items are the common case, and far cheaper to compare.
+        self.draft != self.base && !crate::plan::same_content_ignoring_timestamps(&self.draft, &self.base)
     }
 
     /// Replace both draft and baseline (after save, revert or an outside change).
@@ -422,7 +425,7 @@ pub enum Dialog {
     /// `deleted`: how many items go (the item and, for a task, its subtasks);
     /// `cleanups`: other items whose references to them will be removed.
     DeleteItem { item: Box<Item>, deleted: usize, cleanups: Vec<crate::plan::RefCleanup> },
-    /// The open editor has unsaved changes; `next` runs only if the user discards them.
+    /// The open editor has unsaved changes; `next` runs once they are saved or discarded.
     DiscardDraft { title: String, next: Box<super::Message> },
     /// Editing the "Open in editor" command template.
     EditorCommand { value: String },
@@ -474,6 +477,9 @@ pub struct Workspace {
     pub health_open: bool,
     pub palette: Option<PaletteState>,
     pub dialog: Option<Dialog>,
+    /// "Save" was picked in the unsaved-changes dialog: what to do once the
+    /// item with this id is saved. Dropped when the save fails.
+    pub after_save: Option<(String, Box<super::Message>)>,
     pub git: Option<GitProjectInfo>,
     /// "Open in editor" command template (from prefs); `None` = default.
     pub editor_command: Option<String>,
@@ -614,6 +620,7 @@ impl Workspace {
             health_open: false,
             palette: None,
             dialog: None,
+            after_save: None,
             git: None,
             editor_command: prefs.editor_command.clone(),
             sidebar_collapsed: prefs.sidebar_collapsed,

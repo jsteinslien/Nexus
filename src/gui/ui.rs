@@ -105,6 +105,9 @@ impl UiState {
     pub fn begin_frame(&mut self) {
         self.fields.clear();
         self.rows.clear();
+        for area in self.scrolls.values() {
+            area.places.borrow_mut().clear();
+        }
         self.list_scroll = None;
     }
 
@@ -128,6 +131,24 @@ impl UiState {
         let area = self.scrolls.get(id)?;
         area.wheel.set(None);
         Some(&area.handle)
+    }
+
+    /// Scrolls `key` of the list into view. `false`: its place was only an
+    /// estimate, so ask again on the next frame.
+    pub fn reveal(&self, pane: Pane, key: &str) -> bool {
+        let Some(handle) = self.scroll(pane) else { return true };
+        if let Some(index) = self.row_index(pane, key) {
+            handle.scroll_to_item(index);
+            return true;
+        }
+        // Rows in columns (the board) are not direct children of the scroll area.
+        let Some(area) = self.list_scroll.and_then(|id| self.scrolls.get(id)) else { return true };
+        let Some((top, height)) = area.places.borrow().get(key).copied() else { return true };
+        let (offset, view) = (handle.offset(), f32::from(handle.bounds().size.height));
+        let shown = -f32::from(offset.y);
+        let to = if top < shown || height > view { top } else { shown.max(top + height - view) };
+        handle.set_offset(gpui::point(offset.x, px(-to)));
+        area.heights.borrow().contains_key(key)
     }
 
     pub fn scroll(&self, pane: Pane) -> Option<&ScrollHandle> {
@@ -161,7 +182,14 @@ impl Vx<'_> {
         });
         *slot.handlers.borrow_mut() = Handlers { change: Some(on_change), submit };
         let entity = slot.entity.clone();
-        sync_value(&entity, value, self.window, self.cx);
+        // A single-line input drops line breaks and tabs (a hand-written title
+        // can have them). Comparing with the raw text would set it again on
+        // every frame, throwing the cursor to the end each time.
+        if value.contains(['\n', '\r', '\t']) {
+            sync_value(&entity, &single_line(value), self.window, self.cx);
+        } else {
+            sync_value(&entity, value, self.window, self.cx);
+        }
         entity
     }
 
@@ -178,6 +206,11 @@ impl Vx<'_> {
         sync_value(&entity, value, self.window, self.cx);
         entity
     }
+}
+
+/// `text` on one line: each run of line breaks and tabs becomes a space.
+fn single_line(text: &str) -> String {
+    text.split(['\n', '\r', '\t']).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 fn make_slot<M: InputModeKind + 'static>(entity: Entity<InputBaseState<M>>, cx: &mut gpui::App) -> Slot<M> {
@@ -204,9 +237,17 @@ fn make_slot<M: InputModeKind + 'static>(entity: Entity<InputBaseState<M>>, cx: 
     Slot { entity, handlers, _sub: sub }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`sync_value`] replaced an input's text.
+    pub(super) static VALUE_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Puts `value` into the input when the app's state moved away from what it shows.
 fn sync_value<M: InputModeKind + 'static>(entity: &Entity<InputBaseState<M>>, value: &str, window: &mut Window, cx: &mut gpui::App) {
     if entity.read(cx).value().as_ref() != value {
+        #[cfg(test)]
+        VALUE_SYNCS.set(VALUE_SYNCS.get() + 1);
         let value = value.to_string();
         entity.update(cx, |s, cx| {
             s.set_value(value.clone(), window, cx);
@@ -553,7 +594,7 @@ pub fn picker(
 
 /// One entry of a [`menu_button`]'s menu.
 pub enum MenuEntry {
-    Item { label: String, msg: Option<Message>, danger: bool },
+    Item { label: String, msg: Box<Message>, danger: bool },
     /// A muted line that cannot be picked (a path, a heading).
     Label(String),
     Separator,
@@ -561,11 +602,11 @@ pub enum MenuEntry {
 
 impl MenuEntry {
     pub fn item(label: impl Into<String>, msg: Message) -> Self {
-        MenuEntry::Item { label: label.into(), msg: Some(msg), danger: false }
+        MenuEntry::Item { label: label.into(), msg: Box::new(msg), danger: false }
     }
 
     pub fn danger(label: impl Into<String>, msg: Message) -> Self {
-        MenuEntry::Item { label: label.into(), msg: Some(msg), danger: true }
+        MenuEntry::Item { label: label.into(), msg: Box::new(msg), danger: true }
     }
 }
 
@@ -589,12 +630,10 @@ pub fn with_menu(base: Stateful<Div>, anchor: gpui::Anchor, entries: Vec<MenuEnt
                     MenuEntry::Separator => menu.separator(),
                     MenuEntry::Label(text) => menu.label(text.clone()),
                     MenuEntry::Item { label, msg, danger } => {
-                        let mut item = PopupMenuItem::new(label.clone()).disabled(msg.is_none());
+                        let m = msg.clone();
+                        let mut item = PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| send((*m).clone(), cx));
                         if *danger {
                             item = item.danger();
-                        }
-                        if let Some(m) = msg.clone() {
-                            item = item.on_click(move |_, _, cx| send(m.clone(), cx));
                         }
                         menu.item(item)
                     }
@@ -788,6 +827,14 @@ struct ScrollArea {
     handle: ScrollHandle,
     wheel: Cell<Option<motion::Tween>>,
     displayed: Cell<gpui::Pixels>,
+    /// Heights of the [`LazyRows`] drawn so far, by key.
+    heights: RefCell<HashMap<String, f32>>,
+    /// Top and height of every one of this frame's lazy rows.
+    places: RefCell<HashMap<String, (f32, f32)>>,
+    /// A lazy row turned out taller or shorter than assumed this frame.
+    remeasured: Cell<bool>,
+    /// The lowest offset as of the previous frame.
+    end: Cell<gpui::Pixels>,
 }
 
 impl ScrollArea {
@@ -805,6 +852,20 @@ impl ScrollArea {
         } else {
             self.wheel.set(None);
         }
+    }
+
+    /// After layout. Lazy rows can make the content longer as they are drawn:
+    /// whoever scrolled to the very end stays there.
+    fn painted(&self, window: &mut Window) {
+        let (offset, end) = (self.handle.offset(), -self.handle.max_offset().y);
+        let was_at_end = self.end.replace(end) == offset.y && offset.y < px(0.);
+        if self.remeasured.take() {
+            if was_at_end && end < offset.y {
+                self.handle.set_offset(gpui::point(offset.x, end));
+            }
+            window.request_animation_frame();
+        }
+        self.displayed.set(self.handle.offset().y);
     }
 
     fn wheel(&self, delta: gpui::ScrollDelta) {
@@ -831,7 +892,77 @@ impl ScrollArea {
     }
 }
 
+/// Builds a long scrolled column without building every row: rows further than
+/// a window's height from the visible part become empty boxes of the same
+/// height, so the scrollbar and row indices stay as they are.
+pub struct LazyRows {
+    /// The part of the column to draw, from the top of the scrolled content.
+    draw: std::ops::Range<f32>,
+    /// Where the next row starts.
+    y: f32,
+    gap: f32,
+    /// Assumed height of rows that were never drawn.
+    nominal: f32,
+    area: Rc<ScrollArea>,
+    keys: Vec<Option<String>>,
+}
+
+impl LazyRows {
+    /// Notes a child that is always drawn (a heading), `height` tall.
+    pub fn fixed(&mut self, height: f32) {
+        self.keys.push(None);
+        self.y += height + self.gap;
+    }
+
+    /// The next row: what `build` makes, or an empty box while it is far away.
+    pub fn row(&mut self, key: &str, build: impl FnOnce() -> El) -> El {
+        let height = self.area.heights.borrow().get(key).copied().unwrap_or(self.nominal);
+        let (top, bottom) = (self.y, self.y + height);
+        self.area.places.borrow_mut().insert(key.to_string(), (top, height));
+        self.y = bottom + self.gap;
+        if bottom < self.draw.start || top > self.draw.end {
+            self.keys.push(None);
+            return div().h(px(height)).w_full().flex_none().into_any_element();
+        }
+        self.keys.push(Some(key.to_string()));
+        build()
+    }
+
+    /// Draws every row, however far away (their heights are still noted).
+    pub fn draw_all(&mut self) {
+        self.draw = f32::MIN..f32::MAX;
+    }
+
+    /// Finishes `column`, whose children are exactly the rows noted here, in
+    /// order: remembers how tall the drawn ones turn out.
+    pub fn measured(self, column: Div) -> Div {
+        let LazyRows { area, keys, .. } = self;
+        column.on_children_prepainted(move |bounds, _, _| {
+            let mut heights = area.heights.borrow_mut();
+            for (key, bounds) in keys.iter().zip(&bounds) {
+                if let Some(key) = key {
+                    let height = f32::from(bounds.size.height);
+                    if heights.get(key) != Some(&height) {
+                        heights.insert(key.clone(), height);
+                        area.remeasured.set(true);
+                    }
+                }
+            }
+        })
+    }
+}
+
 impl Vx<'_> {
+    /// Rows for the scroll area `id`, the first one `start` below the top of
+    /// its content and `gap` between them (see [`LazyRows`]).
+    pub fn lazy_rows(&mut self, id: &'static str, start: f32, gap: f32, nominal: f32) -> LazyRows {
+        let area = self.ui.scrolls.entry(id).or_default().clone();
+        let offset = -f32::from(area.handle.offset().y);
+        // The area is never taller than the window.
+        let window = f32::from(self.window.viewport_size().height);
+        LazyRows { draw: offset - window..offset + 2.0 * window, y: start, gap, nominal, area, keys: Vec::new() }
+    }
+
     pub fn scroll_list(&mut self, id: &'static str, rows: Div) -> Div {
         self.ui.list_scroll = Some(id);
         self.scroll(id, rows).size_full()
@@ -854,7 +985,7 @@ impl Vx<'_> {
             .overflow_hidden()
             .child(viewport.test_support())
             .child(Scrollbar::vertical(&handle).id((ElementId::from(id), "bar")).mode(ScrollbarMode::Always))
-            .on_children_prepainted(move |_, _, _| painted.displayed.set(painted.handle.offset().y))
+            .on_children_prepainted(move |_, window, _| painted.painted(window))
             .on_scroll(move |event, _, cx| {
                 area.wheel(event.delta);
                 cx.stop_propagation();
@@ -1025,7 +1156,8 @@ pub fn unsaved_elsewhere(ws: &super::state::Workspace) -> Option<El> {
                 .py(px(8.0))
                 .child(dot(theme::WARNING))
                 .child(body_text(format!("Unsaved changes in \"{}\"", ed.draft.title())))
-                .child(btn("Go back to it", Some(Message::OpenItem(ed.base.id().to_string()))).test_support()),
+                .child(btn("Go back to it", Some(Message::OpenItem(ed.base.id().to_string()))).test_support())
+                .child(tip(btn_primary("Save", (!ed.saving).then_some(Message::Key(super::Shortcut::Save))), shortcut("S"))),
         )
         .into_any_element(),
     )

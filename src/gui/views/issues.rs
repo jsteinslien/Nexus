@@ -1,6 +1,8 @@
 //! Issues: a toolbar over a list or a board (one column per status). The
 //! open issue floats above in the item window (see `workspace`).
 
+use std::collections::HashMap;
+
 use gpui::prelude::*;
 use gpui_kit::TestSupportExt;
 use gpui::{div, px, FontWeight, MouseButton};
@@ -11,12 +13,20 @@ use crate::gui::task::Pane;
 use crate::gui::theme::{self, Btn, Surface, Look};
 use crate::gui::ui::{self, El, Vx};
 use crate::gui::{IssueFilter, Message, QuickKind, Shortcut};
-use crate::plan::{age_label, is_open_status, matches_text, priority_rank, status_options, PRIORITIES, TASK_KINDS, TASK_STATUSES};
+use crate::plan::{age_label, is_open_status, priority_rank, status_options, TextQuery, PRIORITIES, TASK_KINDS, TASK_STATUSES};
 use crate::task::Task;
 
 /// Space around the board and between its columns.
 const BOARD_PAD: f32 = 20.0;
 const COLUMN_GAP: f32 = 12.0;
+/// Usual heights of a list row, a column heading and a board card: only used
+/// for rows that were not drawn yet.
+const ROW_HEIGHT: f32 = 44.0;
+const HEADING_HEIGHT: f32 = 26.0;
+const CARD_HEIGHT: f32 = 92.0;
+/// Boards up to this many cards are drawn whole: card heights vary, and only
+/// drawn ones are known exactly.
+const WHOLE_BOARD: usize = 200;
 
 /// The board's columns: the usual statuses, then any other status in use.
 pub fn board_statuses(ws: &Workspace) -> Vec<String> {
@@ -51,6 +61,7 @@ pub fn column_at(ws: &Workspace, x: f32) -> Option<String> {
 pub fn visible_tasks(ws: &Workspace) -> Vec<&Task> {
     let f = &ws.issues;
     let board = ws.issues_board;
+    let query = TextQuery::new(&f.query);
     let mut list: Vec<&Task> = ws
         .data
         .tasks
@@ -70,7 +81,7 @@ pub fn visible_tasks(ws: &Workspace) -> Vec<&Task> {
             }
             if f.priority != ANY_PRIORITY {
                 let want = if f.priority == "none" { "" } else { f.priority.as_str() };
-                if t.priority != want {
+                if !t.priority.eq_ignore_ascii_case(want) {
                     return false;
                 }
             }
@@ -86,8 +97,7 @@ pub fn visible_tasks(ws: &Workspace) -> Vec<&Task> {
             if f.label != ANY_LABEL && !t.labels.contains(&f.label) {
                 return false;
             }
-            let labels = t.labels.join(" ");
-            matches_text(&[&t.id, &t.title, &t.summary, &t.body, &labels], &f.query)
+            query.matches(&[&t.id, &t.title, &t.summary, &t.body], &t.labels)
         })
         .collect();
     list.sort_by(|a, b| match f.sort {
@@ -171,6 +181,12 @@ pub fn view(ws: &Workspace, vx: &mut Vx) -> El {
     } else if visible.is_empty() && tasks.is_empty() {
         ui::empty_state_action("No issues yet.", ui::btn_primary_icon(Icon::Plus, "New issue", Some(Message::Key(Shortcut::New)))).into_any_element()
     } else if visible.is_empty() {
+        // Clears whatever is in the way: the search text counts too.
+        let (note, label, clear) = match (f.query.trim().is_empty(), active) {
+            (true, _) => ("Nothing matches these filters.", "Clear filters", IssueFilter::Clear),
+            (false, 0) => ("No issues match this search.", "Clear search", IssueFilter::Query(String::new())),
+            (false, _) => ("Nothing matches this search and these filters.", "Clear search and filters", IssueFilter::ClearAll),
+        };
         div()
             .size_full()
             .flex()
@@ -178,8 +194,8 @@ pub fn view(ws: &Workspace, vx: &mut Vx) -> El {
             .items_center()
             .justify_center()
             .gap(px(10.0))
-            .child(ui::muted("Nothing matches these filters."))
-            .child(ui::btn("Clear filters", Some(Message::IssueFilter(IssueFilter::Clear))).test_support())
+            .child(ui::muted(note))
+            .child(ui::btn(label, Some(Message::IssueFilter(clear))).test_support())
             .into_any_element()
     } else if ws.issues_board {
         board(ws, &visible, vx)
@@ -194,7 +210,7 @@ fn filter_panel(ws: &Workspace, active: usize) -> El {
     let f = &ws.issues;
     let tasks = &ws.data.tasks;
     let kinds = options_with_used(&[ANY_KIND], TASK_KINDS.iter().map(|s| s.to_string()).chain(tasks.iter().map(|t| t.kind.clone())));
-    let mut prios = options_with_used(&[ANY_PRIORITY], PRIORITIES.iter().map(|s| s.to_string()).chain(tasks.iter().map(|t| t.priority.clone())));
+    let mut prios = options_with_used(&[ANY_PRIORITY], PRIORITIES.iter().map(|s| s.to_string()).chain(tasks.iter().filter(|t| priority_rank(&t.priority) == PRIORITIES.len()).map(|t| t.priority.clone())));
     prios.push("none".into());
     let mut labels = options_with_used(&[ANY_LABEL], tasks.iter().flat_map(|t| t.labels.iter().cloned()));
     if !labels.contains(&f.label) {
@@ -237,8 +253,13 @@ fn filter_panel(ws: &Workspace, active: usize) -> El {
     panel.into_any_element()
 }
 
-fn feature_title<'a>(ws: &'a Workspace, t: &Task) -> Option<&'a str> {
-    t.feature_id.as_ref().and_then(|id| ws.data.features.iter().find(|x| &x.id == id)).map(|x| x.title.as_str())
+/// Feature titles by id, looked up once per row.
+fn feature_titles(ws: &Workspace) -> HashMap<&str, &str> {
+    ws.data.features.iter().map(|f| (f.id.as_str(), f.title.as_str())).collect()
+}
+
+fn feature_title<'a>(titles: &HashMap<&str, &'a str>, t: &Task) -> Option<&'a str> {
+    titles.get(t.feature_id.as_deref()?).copied()
 }
 
 fn age(t: &Task, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
@@ -247,11 +268,15 @@ fn age(t: &Task, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
 
 fn list(ws: &Workspace, visible: &[&Task], vx: &mut Vx) -> El {
     let now = chrono::Utc::now();
+    let titles = feature_titles(ws);
     // Every status in use is already in here, so each row can share the list.
     let status_choices = board_statuses(ws);
     let width = super::workspace::content_width(ws);
+    let mut lazy = vx.lazy_rows("issues-list", 8.0, 2.0, ROW_HEIGHT);
     let mut rows = ui::col().gap(px(2.0)).px(px(10.0)).py(px(8.0));
     for (index, t) in visible.iter().enumerate() {
+        vx.row(Pane::List, &t.id);
+        rows = rows.child(lazy.row(&t.id, || {
         let active = ws.selected_issue.as_deref() == Some(&t.id);
         let mut line = ui::row().gap(px(10.0)).w_full().overflow_hidden().child(ui::priority_mark(&t.priority)).child(ui::id_text(&t.id).w(px(78.0)).truncate()).child(ui::line(t.title.clone()));
         // "task" and "issue" are the everyday kinds; only the unusual ones are worth a word.
@@ -261,7 +286,7 @@ fn list(ws: &Workspace, visible: &[&Task], vx: &mut Vx) -> El {
         if ws.anchor_ok.get(&t.id) == Some(&false) {
             line = line.child(ui::badge("Anchor lost", theme::Tone::Error));
         }
-        if let Some(feature) = feature_title(ws, t).filter(|_| width >= 920.0) {
+        if let Some(feature) = feature_title(&titles, t).filter(|_| width >= 920.0) {
             line = line.child(ui::muted(feature.to_string()).max_w(px(160.0)).truncate());
         }
         if let Some(age) = age(t, now).filter(|_| width >= 760.0) {
@@ -269,18 +294,19 @@ fn list(ws: &Workspace, visible: &[&Task], vx: &mut Vx) -> El {
         }
         let id = t.id.clone();
         let status = div().w(px(132.0)).child(ui::status_control(format!("status-{}", t.id), status_choices.clone(), &t.status.0, move |s| Message::QuickStatus(id.clone(), s)));
-        vx.row(Pane::List, &t.id);
-        rows = rows.child(ui::entering(
+        ui::entering(
             ws,
             index,
             ui::list_row(&t.id, line, Message::Select(View::Issues, Some(t.id.clone())), active, Some(status.into_any_element())),
-        ));
+        )
+        }));
     }
-    vx.scroll_list("issues-list", rows).into_any_element()
+    vx.scroll_list("issues-list", lazy.measured(rows)).into_any_element()
 }
 
 fn board(ws: &Workspace, visible: &[&Task], vx: &mut Vx) -> El {
     let now = chrono::Utc::now();
+    let titles = feature_titles(ws);
     let statuses = board_statuses(ws);
     let dragging = ws.card_drag.as_ref().filter(|d| d.dragging);
     let over = dragging.and_then(|d| column_at(ws, d.at.x));
@@ -293,6 +319,12 @@ fn board(ws: &Workspace, visible: &[&Task], vx: &mut Vx) -> El {
     let mut index = 0;
     for status in &statuses {
         let members: Vec<&&Task> = visible.iter().filter(|t| &t.status.0 == status).collect();
+        // Below the board's top padding and the column's own.
+        let mut lazy = vx.lazy_rows("issues-board", 22.0, 8.0, CARD_HEIGHT);
+        if visible.len() <= WHOLE_BOARD {
+            lazy.draw_all();
+        }
+        lazy.fixed(HEADING_HEIGHT);
         let mut col = ui::col()
             .gap(px(8.0))
             .w_full()
@@ -312,9 +344,10 @@ fn board(ws: &Workspace, visible: &[&Task], vx: &mut Vx) -> El {
             );
         }
         for t in members {
+            col = col.child(lazy.row(&t.id, || {
             let is_selected = ws.selected_issue.as_deref() == Some(&t.id);
             let selection = if is_selected { selected } else { 0.0 };
-            let mut meta = ui::row().gap(px(8.0)).w_full().overflow_hidden().child(ui::muted(feature_title(ws, t).unwrap_or("").to_string()).flex_1().min_w_0().truncate());
+            let mut meta = ui::row().gap(px(8.0)).w_full().overflow_hidden().child(ui::muted(feature_title(&titles, t).unwrap_or("").to_string()).flex_1().min_w_0().truncate());
             if ws.anchor_ok.get(&t.id) == Some(&false) {
                 meta = meta.child(ui::badge("Anchor lost", theme::Tone::Error).max_w_full().truncate());
             }
@@ -342,13 +375,14 @@ fn board(ws: &Workspace, visible: &[&Task], vx: &mut Vx) -> El {
                 .when(!compact || ws.anchor_ok.get(&t.id) == Some(&false), |c| c.child(meta))
                 .test_support();
             // A card whose status just changed glides in from its old column.
-            let card: El = match &ws.anim.moved {
+            match &ws.anim.moved {
                 Some((id, cols)) if id == &t.id && glide > 0.001 => div().relative().left(px(cols * step * glide)).child(slot).into_any_element(),
                 _ => ui::entering(ws, index, slot),
-            };
-            col = col.child(card);
+            }
+            }));
             index += 1;
         }
+        let col = lazy.measured(col);
         // The whole column lights up while a card is dragged over it.
         let holder = div().flex_1().min_w_0().p(px(6.0)).child(col);
         columns = columns.child(if target && dragging.is_some() { holder.drop_zone(true) } else { holder });

@@ -56,6 +56,40 @@ fn dir_rows(ws: &Workspace, dir: &DirectorySummary, depth: usize, out: &mut Vec<
     }
 }
 
+/// Most paths shown while filtering.
+const MATCH_LIMIT: usize = 300;
+
+fn matching<'a>(ws: &'a Workspace, query: &str) -> Vec<&'a FileSummary> {
+    let mut files = Vec::new();
+    if let Some(data) = &ws.structure.data {
+        all_files(&data.directories, &mut files);
+    }
+    files.retain(|f| f.path.to_lowercase().contains(query));
+    files
+}
+
+/// The files on screen, in display order (for the arrow keys): the expanded
+/// part of the tree or, while filtering, the matching paths.
+pub fn visible_files(ws: &Workspace) -> Vec<&FileSummary> {
+    fn walk<'a>(ws: &'a Workspace, dir: &'a DirectorySummary, out: &mut Vec<&'a FileSummary>) {
+        for sub in dir.subdirectories.iter().filter(|d| ws.structure.expanded.contains(&d.path)) {
+            walk(ws, sub, out);
+        }
+        out.extend(&dir.files);
+    }
+    let q = ws.structure.query.trim().to_lowercase();
+    if !q.is_empty() {
+        let mut files = matching(ws, &q);
+        files.truncate(MATCH_LIMIT);
+        return files;
+    }
+    let mut out = Vec::new();
+    for dir in ws.structure.data.iter().flat_map(|d| &d.directories) {
+        walk(ws, dir, &mut out);
+    }
+    out
+}
+
 fn all_files<'a>(dirs: &'a [DirectorySummary], out: &mut Vec<&'a FileSummary>) {
     for d in dirs {
         out.extend(d.files.iter());
@@ -78,16 +112,19 @@ pub fn file_list(ws: &Workspace, vx: &mut Vx) -> El {
             .into_any_element(),
         (None, None) => ui::empty_state("Reading the project…").into_any_element(),
         (Some(data), None) => {
-            let mut files = Vec::new();
-            all_files(&data.directories, &mut files);
+            let files = matching(ws, &q);
             count = files.len();
             if q.is_empty() {
                 for dir in &data.directories {
                     dir_rows(ws, dir, 0, &mut rows, vx);
                 }
             } else {
-                for f in files.iter().filter(|f| f.path.to_lowercase().contains(&q)).take(300) {
+                for f in files.iter().take(MATCH_LIMIT) {
                     rows.push(file_row(ws, f, f.path.clone(), 0.0, vx));
+                }
+                if count > MATCH_LIMIT {
+                    let note = format!("Showing {MATCH_LIMIT} of {count} matches. Type more to narrow them down.");
+                    rows.push(div().px(px(10.0)).py(px(8.0)).child(ui::muted(note)).into_any_element());
                 }
             }
             if rows.is_empty() {

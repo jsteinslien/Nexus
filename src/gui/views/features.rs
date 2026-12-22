@@ -7,13 +7,14 @@ use crate::gui::task::Pane;
 use crate::gui::ui::{self, El, Vx};
 use crate::gui::{FeatureFilter, Message, QuickKind, Shortcut};
 use crate::items::Feature;
-use crate::plan::{is_open_status, matches_text, priority_rank, status_options, FEATURE_STATUSES};
+use crate::plan::{is_open_status, priority_rank, status_options, TextQuery, FEATURE_STATUSES};
 
 /// Visible features grouped by roadmap item (roadmap order, then the
 /// unplaced ones), each group sorted by priority then title: the order the
 /// list shows them in.
 pub fn grouped(ws: &Workspace) -> Vec<(String, Vec<&Feature>)> {
     let f = &ws.features;
+    let query = TextQuery::new(&f.query);
     let visible: Vec<&Feature> = ws
         .data
         .features
@@ -25,8 +26,7 @@ pub fn grouped(ws: &Workspace) -> Vec<(String, Vec<&Feature>)> {
                 "closed" => !is_open_status(&x.status),
                 s => x.status == s,
             };
-            let labels = x.labels.join(" ");
-            ok && matches_text(&[&x.id, &x.title, &x.summary, &x.body, &labels], &f.query)
+            ok && query.matches(&[&x.id, &x.title, &x.summary, &x.body], &x.labels)
         })
         .collect();
 

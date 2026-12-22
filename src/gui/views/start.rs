@@ -97,6 +97,8 @@ pub fn view(s: &StartScreen, vx: &mut Vx) -> El {
         );
     } else {
         match s.mode {
+            // Initializing or upgrading: its question (and button) are gone.
+            StartMode::Choose | StartMode::Connect if busy.is_some() => panel = panel.child(ui::secondary(busy.unwrap_or_default())),
             StartMode::Choose => {}
             StartMode::Create => {
                 let valid = !s.form.name.trim().is_empty() && !s.form.parent.trim().is_empty() && busy.is_none();
